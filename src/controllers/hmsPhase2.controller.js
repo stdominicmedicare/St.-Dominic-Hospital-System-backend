@@ -102,7 +102,15 @@ export async function opdOrderLab(req, res) {
 export async function opdPrescribe(req, res) {
   try {
     const { visitId } = req.params;
-    const { items, notes, patient_id } = req.body || {};
+    const {
+      items,
+      notes,
+      patient_id,
+      is_provisional,
+      wait_for_result,
+      provisional_reason,
+      dual_id,
+    } = req.body || {};
     let patientId = patient_id;
     let opdVisitId = visitId === 'walk-in' ? null : visitId;
 
@@ -113,6 +121,15 @@ export async function opdPrescribe(req, res) {
     }
     if (!patientId) return res.status(400).json({ error: 'patient_id or visitId required' });
 
+    // REQ-11: clinician chose to wait — do not create Rx
+    if (wait_for_result) {
+      return res.status(400).json({
+        error:
+          'Waiting for lab result — prescription not created. Clear the wait flag or mark provisional to prescribe.',
+        code: 'WAIT_FOR_LAB_RESULT',
+      });
+    }
+
     const rx = await createPrescription({
       patientId,
       items: items || [],
@@ -120,10 +137,18 @@ export async function opdPrescribe(req, res) {
       notes,
       actor: actorFrom(req),
       req,
+      isProvisional: Boolean(is_provisional),
+      waitForResult: Boolean(wait_for_result),
+      provisionalReason: provisional_reason || null,
+      dualIdBody: dual_id || req.body,
     });
     res.status(201).json(rx);
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    res.status(400).json({
+      error: err.message,
+      code: err.code || undefined,
+      open_labs: err.open_labs || undefined,
+    });
   }
 }
 
@@ -231,6 +256,7 @@ export async function labAdvance(req, res) {
       sampleId: req.body.sample_id,
       sampleType: req.body.sample_type,
       paymentOverrideReason: req.body.payment_override_reason || null,
+      dualIdBody: req.body?.dual_id || req.body,
       actor: actorFrom(req),
       req,
     });
@@ -292,6 +318,7 @@ export async function labSend(req, res) {
     const data = await advanceLabOrder({
       orderId: req.params.id,
       toStatus: 'sent',
+      dualIdBody: req.body?.dual_id || req.body,
       actor: actorFrom(req),
       req,
     });
@@ -366,6 +393,7 @@ export async function pharmacyDispense(req, res) {
       prescriptionId: req.params.id,
       partialQuantities: req.body?.partial_quantities || null,
       paymentOverrideReason: req.body?.payment_override_reason || null,
+      dualIdBody: req.body?.dual_id || req.body,
       actor: actorFrom(req),
       req,
     });

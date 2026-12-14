@@ -10,6 +10,8 @@ import {
   assertPayBeforeAllowed,
   paymentStatusForSource,
 } from './paymentPolicyService.js';
+import { evaluatePrescribeProvisionalGate } from './provisionalOrderService.js';
+import { requireDualId } from './dualIdService.js';
 
 /**
  * Snapshot allergies / weight / pregnancy / key labs for prescribe safety (REQ-5).
@@ -107,9 +109,42 @@ export async function createPrescription({
   notes = null,
   actor = {},
   req = null,
+  isProvisional = false,
+  waitForResult = false,
+  provisionalReason = null,
+  dualIdBody = null,
+  skipDualId = false,
 }) {
   if (!patientId) throw new Error('patientId required');
   if (!Array.isArray(items) || !items.length) throw new Error('items[] required');
+
+  // REQ-84: dual-identifier before prescribe (risky step)
+  if (!skipDualId) {
+    await requireDualId({
+      body: dualIdBody || {},
+      patientId,
+      action: 'prescribe',
+      module: 'opd',
+      resourceType: 'prescription',
+      actor,
+      req,
+    });
+  }
+
+  // REQ-11: provisional or wait-for-result when malaria labs pending
+  const gate = await evaluatePrescribeProvisionalGate({
+    patientId,
+    items,
+    isProvisional: Boolean(isProvisional),
+    waitForResult: Boolean(waitForResult),
+  });
+  if (gate.blocked) {
+    const err = new Error(gate.message);
+    err.code = gate.code;
+    err.status = 400;
+    err.open_labs = gate.openMalariaLabs;
+    throw err;
+  }
 
   const safety = await loadPrescribeSafetyContext(patientId, opdVisitId);
 
@@ -123,6 +158,7 @@ export async function createPrescription({
   });
 
   const first = items[0];
+  const provisional = Boolean(isProvisional) || gate.needsGate;
   const baseRx = {
     patient_id: patientId,
     doctor_id: actor.id || null,
@@ -135,6 +171,11 @@ export async function createPrescription({
     opd_visit_id: opdVisitId || null,
     encounter_id: encounter.id,
     source: 'OPD',
+    is_provisional: provisional,
+    awaiting_lab_result: false,
+    provisional_reason:
+      provisionalReason ||
+      (provisional ? 'Pending malaria/lab confirmation' : null),
   };
   const withSafety = {
     ...baseRx,
@@ -144,10 +185,21 @@ export async function createPrescription({
     key_labs: safety.key_labs,
   };
   let { data: rx, error } = await supabase.from('prescriptions').insert(withSafety).select('*').single();
-  if (error && /allergies|weight_kg|pregnancy_status|key_labs|column .* does not exist/i.test(error.message)) {
-    ({ data: rx, error } = await supabase.from('prescriptions').insert(baseRx).select('*').single());
+  if (error && /is_provisional|awaiting_lab_result|provisional_reason|column .* does not exist/i.test(error.message)) {
+    const { is_provisional, awaiting_lab_result, provisional_reason, ...legacySafe } = withSafety;
+    ({ data: rx, error } = await supabase.from('prescriptions').insert(legacySafe).select('*').single());
     if (!error && rx) {
-      rx = { ...rx, ...safety, _safety_persisted: false };
+      rx = { ...rx, is_provisional, awaiting_lab_result, provisional_reason, _provisional_persisted: false };
+    }
+  }
+  if (error && /allergies|weight_kg|pregnancy_status|key_labs|column .* does not exist/i.test(error.message)) {
+    const { allergies, weight_kg, pregnancy_status, key_labs, is_provisional, awaiting_lab_result, provisional_reason, ...legacy } = withSafety;
+    ({ data: rx, error } = await supabase.from('prescriptions').insert({ ...baseRx, ...Object.fromEntries(Object.entries({ is_provisional, awaiting_lab_result, provisional_reason }).filter(([, v]) => v != null)) }).select('*').single());
+    if (error && /is_provisional|awaiting_lab_result|provisional_reason|column .* does not exist/i.test(error.message)) {
+      ({ data: rx, error } = await supabase.from('prescriptions').insert(baseRx).select('*').single());
+    }
+    if (!error && rx) {
+      rx = { ...rx, allergies, weight_kg, pregnancy_status, key_labs, is_provisional: provisional, awaiting_lab_result: false, _safety_persisted: false };
     }
   }
   if (error) throw error;
@@ -292,12 +344,36 @@ export async function dispensePrescription({
   req = null,
   partialQuantities = null,
   paymentOverrideReason = null,
+  dualIdBody = null,
+  skipDualId = false,
 }) {
   const { data: rx } = await supabase.from('prescriptions').select('*').eq('id', prescriptionId).single();
   if (!rx) throw new Error('Prescription not found');
   // 'active' = partially dispensed (avoid new prescription_status enum label in same migration txn)
   if (!['pending', 'active'].includes(rx.status)) {
     throw new Error('Prescription is not awaiting dispense');
+  }
+
+  // REQ-11: do not dispense prescriptions explicitly waiting for lab result
+  if (rx.awaiting_lab_result) {
+    const err = new Error('Prescription is awaiting lab result — cannot dispense yet');
+    err.code = 'AWAITING_LAB_RESULT';
+    err.status = 400;
+    throw err;
+  }
+
+  // REQ-84: dual-identifier before dispense
+  if (!skipDualId) {
+    await requireDualId({
+      body: dualIdBody || {},
+      patientId: rx.patient_id,
+      action: 'dispense',
+      module: 'pharmacy',
+      resourceType: 'prescription',
+      resourceId: prescriptionId,
+      actor,
+      req,
+    });
   }
 
   // REQ-14: pay-before gate (charges should already exist from prescribe)

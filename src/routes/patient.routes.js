@@ -20,6 +20,7 @@ import {
   getIcuMonitoringReport,
   getTransfusionHistory,
 } from '../controllers/patient.controller.js';
+import * as p5c from '../controllers/phase5Cdef.controller.js';
 
 const router = Router();
 
@@ -40,5 +41,10 @@ router.patch('/ambulance-requests/:id/cancel', cancelAmbulanceRequest);
 router.get('/icu-status', getIcuStatus);
 router.get('/icu-monitoring-report', getIcuMonitoringReport);
 router.get('/transfusion-history', getTransfusionHistory);
+
+router.get('/lab-results', p5c.patientLabResults);
+router.patch('/preferences', p5c.portalPreferences);
+router.post('/appointments/book-pay', p5c.patientBookPay);
+router.patch('/appointments/:id/action', p5c.patientAppointmentAction);
 
 export default router;

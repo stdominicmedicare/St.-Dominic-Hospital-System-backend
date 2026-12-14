@@ -20,6 +20,7 @@ import {
   getBearerToken,
   isSupabaseMfaEnabled,
 } from '../utils/userSupabase.js';
+import * as p5c from '../controllers/phase5Cdef.controller.js';
 
 const router = Router();
 
@@ -32,6 +33,11 @@ router.get('/security-policy', (_req, res) => {
     https_required_in_production: true,
   });
 });
+
+/** REQ-100/101 — public patient portal activation + OTP (synthetic SMS in response). */
+router.post('/portal/activate', p5c.portalActivate);
+router.post('/portal/otp/request', p5c.portalOtpRequest);
+router.post('/portal/otp/verify', p5c.portalOtpVerify);
 
 /**
  * POST /api/auth/check-lock — public pre-check before Supabase sign-in.

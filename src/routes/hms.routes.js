@@ -25,6 +25,8 @@ import * as p2 from '../controllers/hmsPhase2.controller.js';
 import * as p3 from '../controllers/hmsPhase3.controller.js';
 import * as p4 from '../controllers/hmsPhase4.controller.js';
 import * as p5 from '../controllers/hmsPhase5.controller.js';
+import * as p5r from '../controllers/hmsPhase5Remediation.controller.js';
+import * as p5c from '../controllers/phase5Cdef.controller.js';
 import * as cref from '../controllers/clinicalReferral.controller.js';
 
 const router = Router();
@@ -406,6 +408,10 @@ router.post(
 // --- Maternity (06) — write requires edit (Accounts/Lab/Pharmacy blocked by matrix) ---
 router.get('/maternity/kpis', requirePortal('maternity'), p3.maternityKpis);
 router.get('/maternity/board', requirePortal('maternity'), p3.maternityBoard);
+router.get('/maternity/stock', requirePortal('maternity'), p3.maternityStock);
+router.post('/maternity/stock-alerts/:id/ack', requirePortal('maternity', { minLevel: 'edit' }), p3.maternityStockAck);
+router.get('/maternity/expected', requirePortal('maternity'), p5r.maternityExpected);
+router.post('/maternity/referral-ins', requirePortal('maternity', { minLevel: 'edit' }), p5r.maternityReferralInCreate);
 router.get('/maternity/deliveries', requirePortal('maternity'), p3.maternityDeliveries);
 router.post('/maternity/admit', requirePortal('maternity', { minLevel: 'edit' }), p3.maternityAdmit);
 router.get('/maternity/:admissionId/partograph', requirePortal('maternity'), p3.maternityPartographList);
@@ -506,5 +512,63 @@ router.get('/security/subject-requests', requirePortal('security'), p5.subjectRe
 router.post('/security/subject-requests', requirePortal('security', { minLevel: 'edit' }), p5.subjectRequestsCreate);
 router.patch('/security/subject-requests/:id', requirePortal('security', { minLevel: 'edit' }), p5.subjectRequestsPatch);
 router.get('/users/job-titles', requirePortal('roles'), p5.jobTitlesList);
+
+// ===========================================================================
+// Phase 5 remediations — wards, doctor inbox, ICU clinical
+// ===========================================================================
+router.get('/wards/kpis', requirePortal('wards'), p5r.wardsKpis);
+router.get('/wards/board', requirePortal('wards'), p5r.wardsBoard);
+router.post('/wards/admit', requirePortal('wards', { minLevel: 'edit' }), p5r.wardsAdmit);
+router.post('/wards/:id/discharge', requirePortal('wards', { minLevel: 'edit' }), p5r.wardsDischarge);
+router.post('/wards/beds/:bedId/free', requirePortal('wards', { minLevel: 'edit' }), p5r.wardsBedFree);
+
+router.get('/doctor/inbox', requirePortal('doctors'), p5r.doctorInboxList);
+router.post('/doctor/inbox/ack', requirePortal('doctors', { minLevel: 'edit' }), p5r.doctorInboxAck);
+router.post('/doctor/inbox/escalate', requirePortal('doctors', { minLevel: 'edit' }), p5r.doctorInboxEscalate);
+router.post('/doctor/clock-out-handoff', requirePortal('doctors', { minLevel: 'edit' }), p5r.doctorClockOutHandoff);
+
+router.post('/icu/chart', requirePortal('icu', { minLevel: 'edit' }), p5r.icuChartAdd);
+router.get('/icu/chart/:patientId', requirePortal('icu'), p5r.icuChartTrend);
+router.post('/icu/mar', requirePortal('icu', { minLevel: 'edit' }), p5r.icuMarAdd);
+router.get('/icu/mar/:patientId', requirePortal('icu'), p5r.icuMarList);
+router.post('/icu/admissions/:id/confirm', requirePortal('icu', { minLevel: 'edit' }), p5r.icuConfirm);
+
+// Phase 5 Batches C–F (non-duplicative APIs)
+router.post('/clinical/blood-requests', requirePortal('anc', { minLevel: 'edit' }), p5c.clinicalBloodRequest);
+router.post('/maternity/clinical/blood-requests', requirePortal('maternity', { minLevel: 'edit' }), p5c.clinicalBloodRequest);
+router.post('/blood-requests/:id/ready', requirePortal('bloodbank', { minLevel: 'edit' }), p5c.bloodReadyAck);
+
+router.get('/lab/patient-releases/held', requirePortal('lab'), p5c.heldLabReleases);
+router.post('/lab/patient-releases/:id/release', requirePortal('lab', { minLevel: 'edit' }), p5c.releaseLabToPatient);
+
+router.get('/hiv/linkage-queue', requirePortal('hiv'), p5c.hivLinkageList);
+router.post('/hiv/linkage-queue/:id/close', requirePortal('hiv', { minLevel: 'edit' }), p5c.hivLinkageClose);
+
+router.get('/access-lifecycle', requirePortal('roles'), p5c.accessLifecycleList);
+router.post('/access-lifecycle', requirePortal('roles'), p5c.accessLifecycleCreate);
+router.post('/access-lifecycle/:id/resolve', requirePortal('roles'), p5c.accessLifecycleResolve);
+
+router.post('/back-entries', requirePortal('home', { minLevel: 'edit' }), p5c.backEntryCreate);
+router.get('/back-entries', requirePortal('home'), p5c.backEntryList);
+
+router.post('/handoffs', requirePortal('home', { minLevel: 'edit' }), p5c.handoffCreate);
+router.get('/handoffs', requirePortal('home'), p5c.handoffList);
+router.patch('/handoffs/:id', requirePortal('home', { minLevel: 'edit' }), p5c.handoffPatch);
+
+router.get('/maternity/death-reviews', requirePortal('maternity'), p5c.maternalDeathList);
+router.post('/maternity/death-reviews', requirePortal('maternity', { minLevel: 'edit' }), p5c.maternalDeathCreate);
+
+router.get('/specialist/clinics', requirePortal('specialist'), p5c.specialistClinics);
+router.get('/specialist/sessions', requirePortal('specialist'), p5c.specialistSessions);
+router.post('/specialist/consultations', requirePortal('specialist', { minLevel: 'edit' }), p5c.specialistConsultSave);
+
+router.get('/emergency/encounters', requirePortal('emergency'), p5c.emergencyList);
+router.post('/emergency/encounters', requirePortal('emergency', { minLevel: 'edit' }), p5c.emergencyCreate);
+
+router.get('/theatre/cases', requirePortal('theatre'), p5c.theatreList);
+router.post('/theatre/cases', requirePortal('theatre', { minLevel: 'edit' }), p5c.theatreCreate);
+router.patch('/theatre/cases/:id', requirePortal('theatre', { minLevel: 'edit' }), p5c.theatrePatch);
+
+router.post('/patients/:patientId/portal-activation', requirePortal('patients', { minLevel: 'edit' }), p5c.issueActivationCode);
 
 export default router;

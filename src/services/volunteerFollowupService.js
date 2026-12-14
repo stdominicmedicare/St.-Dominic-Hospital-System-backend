@@ -78,6 +78,15 @@ export async function syncMissedVisitTasks() {
     if (existing) continue;
 
     const patient = await loadPatientSlim(a.patient_id);
+    if (a.patient_id) {
+      const { data: prof } = await supabase
+        .from('profiles')
+        .select('volunteer_contact_consent')
+        .eq('id', a.patient_id)
+        .maybeSingle();
+      const c = prof?.volunteer_contact_consent;
+      if (c === 'none') continue;
+    }
     // patient_id column FKs profiles — leave null for HMS patients; name/phone/landmark only
     const row = {
       appointment_id: a.id,

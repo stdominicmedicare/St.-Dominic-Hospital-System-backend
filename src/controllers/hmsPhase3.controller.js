@@ -180,6 +180,52 @@ export async function maternityDelivery(req, res) {
   }
 }
 
+/** REQ-18 — blood + key drug stock on labour board + department alerts */
+export async function maternityStock(req, res) {
+  try {
+    const stock = await import('../services/departmentStockAlertService.js');
+    let snapshot;
+    try {
+      snapshot = await stock.getMaternityStockSnapshot();
+    } catch (e) {
+      console.warn('[maternityStock] snapshot failed:', e.message);
+      snapshot = {
+        drugs: [
+          { kind: 'drug', key: 'oxytocin', label: 'oxytocin', quantity: 0, threshold: 10, status: 'critical' },
+          { kind: 'drug', key: 'misoprostol', label: 'misoprostol', quantity: 0, threshold: 10, status: 'critical' },
+          { kind: 'drug', key: 'magnesium sulfate', label: 'magnesium sulfate', quantity: 0, threshold: 5, status: 'critical' },
+          { kind: 'drug', key: 'tranexamic acid', label: 'tranexamic acid', quantity: 0, threshold: 5, status: 'critical' },
+        ],
+        blood: [],
+        generated_at: new Date().toISOString(),
+        _degraded: true,
+      };
+    }
+    let alerts = [];
+    try {
+      alerts = await stock.listDepartmentStockAlerts({ department: 'maternity' });
+      await stock.syncMaternityStockAlerts({ actor: actorFrom(req), req }).catch(() => null);
+      const alertsFresh = await stock.listDepartmentStockAlerts({ department: 'maternity' });
+      if (alertsFresh.length) alerts = alertsFresh;
+    } catch (e) {
+      console.warn('[maternityStock] alerts failed:', e.message);
+    }
+    res.json({ snapshot, alerts });
+  } catch (err) {
+    handle(err, res);
+  }
+}
+
+export async function maternityStockAck(req, res) {
+  try {
+    const stock = await import('../services/departmentStockAlertService.js');
+    const row = await stock.acknowledgeStockAlert(req.params.id, actorFrom(req));
+    res.json(row);
+  } catch (err) {
+    handle(err, res);
+  }
+}
+
 export async function maternityDeliveries(req, res) {
   try {
     res.json(await mch.listDeliveries({ limit: Number(req.query.limit) || 50 }));

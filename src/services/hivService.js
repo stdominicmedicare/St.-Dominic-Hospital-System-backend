@@ -200,6 +200,20 @@ export async function recordHtsTest(body = {}, actor = {}, req = null) {
     after: { id: data.id, result: data.result, hts_no: data.hts_no },
     req,
   });
+  if (
+    body.patient_id &&
+    ['positive', 'reactive'].includes(String(data.result || '').toLowerCase())
+  ) {
+    try {
+      const { enqueueHivLinkage } = await import('./phase5CdefService.js');
+      await enqueueHivLinkage(
+        { patientId: body.patient_id, sourceModule: 'hiv', sourceId: data.id, testResult: 'positive' },
+        actor
+      );
+    } catch {
+      /* linkage queue optional until migration */
+    }
+  }
   return data;
 }
 
@@ -570,6 +584,7 @@ export async function markRefill(body = {}, actor = {}, req = null) {
       notes: `HIV ART refill ${enr.art_no || ''}`.trim(),
       actor,
       req,
+      skipDualId: true, // dual-ID confirmed at HIV portal charting step
     });
     await supabase.from('prescriptions').update({ source: 'HIV' }).eq('id', prescription.id);
   }

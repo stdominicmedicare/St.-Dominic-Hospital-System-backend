@@ -207,6 +207,8 @@ export async function advanceLabOrder({
   sampleId = null,
   sampleType = null,
   paymentOverrideReason = null,
+  dualIdBody = null,
+  skipDualId = false,
   actor = {},
   req = null,
 }) {
@@ -215,6 +217,21 @@ export async function advanceLabOrder({
   if (!order) throw new Error('Lab order not found');
   if (['verified', 'sent'].includes(normalizeOrderStatus(order.status)) && target !== 'sent') {
     throw new Error('Verified/sent orders cannot move backwards');
+  }
+
+  // REQ-84: dual-identifier before sample collection / result release
+  if (!skipDualId && ['sample_collected', 'sent'].includes(target)) {
+    const { requireDualId } = await import('./dualIdService.js');
+    await requireDualId({
+      body: dualIdBody || {},
+      patientId: order.patient_id,
+      action: target === 'sent' ? 'lab_send' : 'lab_collect',
+      module: 'lab',
+      resourceType: 'lab_order',
+      resourceId: orderId,
+      actor,
+      req,
+    });
   }
 
   // REQ-14: pay-before gate at sample collection (OPD cash)
@@ -287,14 +304,28 @@ export async function advanceLabOrder({
   });
 
   if (target === 'sent') {
+    const urg =
+      String(order.priority || '').toLowerCase() === 'stat' ||
+      String(order.priority || '').toLowerCase() === 'urgent'
+        ? 'critical'
+        : 'high';
     await notifyLabRequester({
       order,
       type: 'lab_sent',
       title: 'Lab results sent',
       body: `Order ${order.request_no || orderId} results are available.`,
       resourceId: orderId,
-      meta: { status: 'sent' },
+      meta: { status: 'sent', urgency: urg },
     });
+    try {
+      const { deliverLabOrderToDoctorInbox, createPatientLabReleasesForOrder } = await import(
+        './phase5CdefService.js'
+      );
+      await deliverLabOrderToDoctorInbox(orderId, actor, req);
+      await createPatientLabReleasesForOrder(orderId, actor, req);
+    } catch {
+      /* optional until migration */
+    }
   }
 
   return data;
@@ -676,6 +707,26 @@ export async function createResultVersion({
     metadata: { changeReason, version },
     req,
   });
+
+  if (item.order) {
+    try {
+      const { notifyClinicalCorrection } = await import('./phase5CdefService.js');
+      await notifyClinicalCorrection({
+        patientId: item.order.patient_id,
+        module: 'lab',
+        resourceType: 'lab_result',
+        resourceId: updated.id,
+        originalValue: { value: current.value, version: current.version || 1 },
+        newValue: { value: updated.value, version },
+        changeReason,
+        notifyDoctorId: item.order.ordered_by || null,
+        actor,
+        req,
+      });
+    } catch {
+      /* optional until migration */
+    }
+  }
 
   return updated;
 }

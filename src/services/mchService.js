@@ -747,6 +747,21 @@ export async function saveDelivery(body = {}, actor = {}, req = null) {
   const { data: adm } = await supabase.from('maternity_admissions').select('*').eq('id', body.admission_id).single();
   if (!adm) throw new Error('Admission not found');
 
+  // REQ-84: dual-identifier before recording delivery
+  if (!body.skip_dual_id) {
+    const { requireDualId } = await import('./dualIdService.js');
+    await requireDualId({
+      body: body.dual_id || body,
+      patientId: adm.patient_id,
+      action: 'delivery',
+      module: 'maternity',
+      resourceType: 'maternity_admission',
+      resourceId: adm.id,
+      actor,
+      req,
+    });
+  }
+
   const deliveredAt = body.delivered_at || new Date().toISOString();
   const deliveryDate = deliveredAt.slice(0, 10);
 
@@ -1672,4 +1687,77 @@ export async function getMchHomeCounts() {
   const { data } = await supabase.from('hms_phase3_mch_counts').select('*').maybeSingle();
   if (data) return data;
   return {};
+}
+
+/** REQ-142 — ANC expected arrivals (EDD within 14 days) for labour board */
+export async function listExpectedArrivals() {
+  const today = new Date().toISOString().slice(0, 10);
+  const inTwoWeeks = new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10);
+  const { data, error } = await supabase
+    .from('anc_pregnancies')
+    .select('*, patient:profiles!anc_pregnancies_patient_id_fkey(id, full_name, mrn, phone)')
+    .eq('status', 'active')
+    .is('referred_to_maternity_at', null)
+    .gte('edd', today)
+    .lte('edd', inTwoWeeks)
+    .order('edd', { ascending: true });
+  if (error) {
+    const fb = await supabase
+      .from('anc_pregnancies')
+      .select('*')
+      .eq('status', 'active')
+      .gte('edd', today)
+      .lte('edd', inTwoWeeks);
+    if (fb.error) throw fb.error;
+    const rows = [];
+    for (const r of fb.data || []) {
+      rows.push({ ...r, patient: await patientBrief(r.patient_id) });
+    }
+    return rows;
+  }
+  return data || [];
+}
+
+export async function listMaternityReferralIns({ status = 'expected' } = {}) {
+  let q = supabase.from('maternity_referral_ins').select('*').order('created_at', { ascending: false }).limit(50);
+  if (status) q = q.eq('status', status);
+  const { data, error } = await q;
+  if (error) {
+    if (/maternity_referral_ins|does not exist/i.test(error.message || '')) return [];
+    throw error;
+  }
+  return data || [];
+}
+
+export async function createMaternityReferralIn(body = {}, actor = {}, req = null) {
+  if (!body.mother_name) throw new Error('mother_name is required');
+  const { data, error } = await supabase
+    .from('maternity_referral_ins')
+    .insert({
+      patient_id: body.patient_id || null,
+      mother_name: body.mother_name,
+      phone: body.phone || null,
+      referring_facility: body.referring_facility || null,
+      reason: body.reason || null,
+      edd: body.edd || null,
+      blood_group: body.blood_group || null,
+      notes: body.notes || null,
+      status: body.status || 'expected',
+      created_by: actor.id || null,
+    })
+    .select('*')
+    .single();
+  if (error) throw error;
+  await writeAuditLog({
+    actorId: actor.id,
+    actorEmail: actor.email,
+    actorRole: actor.role,
+    action: 'create',
+    resourceType: 'maternity_referral_in',
+    resourceId: data.id,
+    module: 'maternity',
+    after: data,
+    req,
+  });
+  return data;
 }

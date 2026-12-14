@@ -198,6 +198,8 @@ export async function updateOpdVisit({
     'examination',
     'diagnosis',
     'diagnosis_icd10',
+    'diagnosis_provisional',
+    'diagnosis_awaiting_lab',
     'plan',
     'visit_type',
     'is_urgent',
@@ -205,6 +207,30 @@ export async function updateOpdVisit({
   const updates = { updated_at: new Date().toISOString() };
   for (const k of allowed) {
     if (patch[k] !== undefined) updates[k] = patch[k];
+  }
+
+  // REQ-11: auto-mark malaria diagnosis provisional when labs pending
+  if (updates.diagnosis !== undefined || updates.diagnosis_provisional !== undefined || updates.diagnosis_awaiting_lab !== undefined) {
+    try {
+      const { evaluateDiagnosisProvisional } = await import('./provisionalOrderService.js');
+      const dx = updates.diagnosis !== undefined ? updates.diagnosis : before.diagnosis;
+      const flags = await evaluateDiagnosisProvisional({
+        patientId: before.patient_id,
+        diagnosis: dx,
+        diagnosisProvisional:
+          updates.diagnosis_provisional !== undefined
+            ? updates.diagnosis_provisional
+            : before.diagnosis_provisional,
+        diagnosisAwaitingLab:
+          updates.diagnosis_awaiting_lab !== undefined
+            ? updates.diagnosis_awaiting_lab
+            : before.diagnosis_awaiting_lab,
+      });
+      updates.diagnosis_provisional = flags.diagnosis_provisional;
+      updates.diagnosis_awaiting_lab = flags.diagnosis_awaiting_lab;
+    } catch (e) {
+      console.warn('[opd] provisional diagnosis eval skipped:', e.message);
+    }
   }
 
   if (updates.vitals) {

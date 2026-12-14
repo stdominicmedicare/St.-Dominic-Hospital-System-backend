@@ -199,18 +199,9 @@ export async function securityPolicy(_req, res) {
     idle_logout_minutes: 15,
     password_rule: '10+ chars with upper, lower, digit, special; change yearly (90-day expiry) + first-login force change',
     two_step: 'Required for Administrator; optional flag for other roles',
-    mfa_provider:
-      process.env.ENABLE_SUPABASE_MFA === 'true'
-        ? process.env.ENABLE_MFA_ENFORCEMENT === 'true'
-          ? 'configured'
-          : 'configured_soft'
-        : 'not_configured',
-    mfa_provider_label:
-      process.env.ENABLE_SUPABASE_MFA === 'true'
-        ? process.env.ENABLE_MFA_ENFORCEMENT === 'true'
-          ? 'Supabase TOTP (enforced)'
-          : 'Supabase TOTP (enabled; enforcement off)'
-        : 'Not configured — enable TOTP in Supabase + ENABLE_SUPABASE_MFA',
+    mfa_provider: process.env.SMS_PROVIDER
+      ? 'configured'
+      : 'TODO — SMS/app provider not configured; flags + AAL wiring present',
     hiv_records: 'HIV flag only · every view logged',
     audit: 'Append-only — nobody (including Administrator) can edit or delete logs',
     backups: BACKUP_POLICY,
