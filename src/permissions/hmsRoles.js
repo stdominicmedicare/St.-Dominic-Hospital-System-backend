@@ -15,11 +15,21 @@ export const HMS_ROLES = {
   Laboratory: 'Laboratory',
   Pharmacy: 'Pharmacy',
   Accounts: 'Accounts',
+  // REQ-40 extended operational roles (matrix columns with clear limits)
+  HIVCounsellor: 'HIVCounsellor',
+  ARTDoctor: 'ARTDoctor',
+  BloodBankStaff: 'BloodBankStaff',
+  AmbulanceDriver: 'AmbulanceDriver',
+  ICUNurse: 'ICUNurse',
+  VolunteerCoordinator: 'VolunteerCoordinator',
+  Volunteer: 'Volunteer',
+  Patient: 'Patient',
 };
 
 /** Map fine-grained app_role → HMS label (null = non-HMS legacy portal). */
 export const APP_ROLE_TO_HMS = {
   Admin: HMS_ROLES.Administrator,
+  Administrator: HMS_ROLES.Administrator,
   Clerk: HMS_ROLES.Clerk,
   // Legacy aliases until profiles migrated
   Receptionist: HMS_ROLES.Clerk,
@@ -30,12 +40,18 @@ export const APP_ROLE_TO_HMS = {
   Laboratory: HMS_ROLES.Laboratory,
   Pharmacy: HMS_ROLES.Pharmacy,
   Accounts: HMS_ROLES.Accounts,
-  Patient: null,
-  Ambulance: null,
-  ICU: null,
-  BloodBank: null,
-  'Blood Bank': null,
-  Volunteer: null,
+  HIVCounsellor: HMS_ROLES.HIVCounsellor,
+  ARTDoctor: HMS_ROLES.ARTDoctor,
+  BloodBankStaff: HMS_ROLES.BloodBankStaff,
+  BloodBank: HMS_ROLES.BloodBankStaff,
+  'Blood Bank': HMS_ROLES.BloodBankStaff,
+  AmbulanceDriver: HMS_ROLES.AmbulanceDriver,
+  Ambulance: HMS_ROLES.AmbulanceDriver,
+  ICUNurse: HMS_ROLES.ICUNurse,
+  ICU: HMS_ROLES.ICUNurse,
+  VolunteerCoordinator: HMS_ROLES.VolunteerCoordinator,
+  Volunteer: HMS_ROLES.Volunteer,
+  Patient: HMS_ROLES.Patient,
   GeneralUser: null,
 };
 
@@ -167,6 +183,8 @@ export const PORTAL_MATRIX = {
     [HMS_ROLES.Laboratory]: 'edit',
     [HMS_ROLES.Pharmacy]: 'edit',
     [HMS_ROLES.Accounts]: 'none',
+    [HMS_ROLES.HIVCounsellor]: 'full',
+    [HMS_ROLES.ARTDoctor]: 'full',
   },
   lab: {
     [HMS_ROLES.Administrator]: 'full',
@@ -237,6 +255,8 @@ export const PORTAL_MATRIX = {
     [HMS_ROLES.Laboratory]: 'none',
     [HMS_ROLES.Pharmacy]: 'none',
     [HMS_ROLES.Accounts]: 'none',
+    [HMS_ROLES.ARTDoctor]: 'full',
+    [HMS_ROLES.HIVCounsellor]: 'view',
   },
   icu: {
     [HMS_ROLES.Administrator]: 'full',
@@ -247,6 +267,7 @@ export const PORTAL_MATRIX = {
     [HMS_ROLES.Laboratory]: 'none',
     [HMS_ROLES.Pharmacy]: 'none',
     [HMS_ROLES.Accounts]: 'none',
+    [HMS_ROLES.ICUNurse]: 'full',
   },
   ambulance: {
     [HMS_ROLES.Administrator]: 'full',
@@ -257,6 +278,7 @@ export const PORTAL_MATRIX = {
     [HMS_ROLES.Laboratory]: 'none',
     [HMS_ROLES.Pharmacy]: 'none',
     [HMS_ROLES.Accounts]: 'none',
+    [HMS_ROLES.AmbulanceDriver]: 'full',
   },
   bloodbank: {
     [HMS_ROLES.Administrator]: 'full',
@@ -267,16 +289,26 @@ export const PORTAL_MATRIX = {
     [HMS_ROLES.Laboratory]: 'none',
     [HMS_ROLES.Pharmacy]: 'none',
     [HMS_ROLES.Accounts]: 'none',
+    [HMS_ROLES.BloodBankStaff]: 'full',
+  },
+  volunteer: {
+    [HMS_ROLES.Administrator]: 'full',
+    [HMS_ROLES.VolunteerCoordinator]: 'edit',
+    [HMS_ROLES.Volunteer]: 'view',
+  },
+  patient: {
+    [HMS_ROLES.Administrator]: 'full',
+    [HMS_ROLES.Patient]: 'view',
   },
 };
 
 /** Fine-grained app_role allow-lists for existing module APIs / UI. */
 export const EXISTING_MODULE_APP_ROLES = {
-  doctors: ['Admin', 'Doctor'],
-  icu: ['Admin', 'ICU'],
-  ambulance: ['Admin', 'Ambulance'],
-  bloodbank: ['Admin', 'BloodBank', 'Blood Bank'],
-  volunteer: ['Admin', 'Volunteer'],
+  doctors: ['Admin', 'Doctor', 'ARTDoctor', 'HIVCounsellor'],
+  icu: ['Admin', 'ICU', 'ICUNurse'],
+  ambulance: ['Admin', 'Ambulance', 'AmbulanceDriver'],
+  bloodbank: ['Admin', 'BloodBank', 'Blood Bank', 'BloodBankStaff'],
+  volunteer: ['Admin', 'Volunteer', 'VolunteerCoordinator'],
 };
 
 export function canAccessExistingModule(appRole, moduleKey) {
@@ -301,6 +333,7 @@ export function getPortalAccess(appRole, portalKey) {
 export function canSeePortal(appRole, portalKey, flags = {}) {
   const level = getPortalAccess(appRole, portalKey);
   if (level === 'none') return false;
+  // HIV portal always needs the flag (HIV counsellor / ART doctor included)
   if (portalKey === 'hiv') return Boolean(flags.can_access_hiv);
   return true;
 }

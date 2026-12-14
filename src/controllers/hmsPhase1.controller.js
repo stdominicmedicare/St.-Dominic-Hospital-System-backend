@@ -39,6 +39,7 @@ import { mergePatients } from './records.controller.js';
 import { buildExcelBuffer, buildPdfBuffer, sendBinary } from '../services/exportService.js';
 import { writeAuditLog } from '../services/auditService.js';
 import { OPD_STEPS, opdStatusToStep } from '../services/vitalsService.js';
+import { canAccessHiv, maskHivAppointmentRow } from '../utils/hivPrivacy.js';
 
 function actorFrom(req) {
   return {
@@ -477,20 +478,9 @@ export async function appointmentsList(req, res) {
       defaulters: req.query.defaulters === '1',
       limit: Number(req.query.limit) || 200,
     });
-    // Hide HIV patient names unless permitted
-    const flags = normalizeFlags(req.profile || {});
-    const canHiv = Boolean(flags.can_access_hiv) || req.role === 'Admin';
-    const masked = rows.map((r) => {
-      if (r.clinic === 'hiv' && !canHiv) {
-        return {
-          ...r,
-          patient: r.patient
-            ? { ...r.patient, full_name: 'Name hidden', phone: null }
-            : r.patient,
-        };
-      }
-      return r;
-    });
+    // REQ-36: Special clinic label always; phones/names for HIV rows need can_access_hiv
+    const canHiv = canAccessHiv(req);
+    const masked = rows.map((r) => maskHivAppointmentRow(r, canHiv));
     res.json(masked);
   } catch (err) {
     res.status(500).json({ error: err.message });

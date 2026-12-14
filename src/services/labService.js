@@ -7,6 +7,7 @@ import { nextDocumentNo } from './documentSequenceService.js';
 import { createEncounter, updateEncounterStatus } from './encounterService.js';
 import { addChargeLine } from './billingService.js';
 import { writeAuditLog } from './auditService.js';
+import { assertPayBeforeAllowed, paymentStatusForSource } from './paymentPolicyService.js';
 
 const ORDER_FLOW = [
   'requested',
@@ -167,6 +168,7 @@ export async function advanceLabOrder({
   toStatus,
   sampleId = null,
   sampleType = null,
+  paymentOverrideReason = null,
   actor = {},
   req = null,
 }) {
@@ -175,6 +177,23 @@ export async function advanceLabOrder({
   if (!order) throw new Error('Lab order not found');
   if (['verified', 'sent'].includes(normalizeOrderStatus(order.status)) && target !== 'sent') {
     throw new Error('Verified/sent orders cannot move backwards');
+  }
+
+  // REQ-14: pay-before gate at sample collection (OPD cash)
+  if (target === 'sample_collected') {
+    await assertPayBeforeAllowed({
+      patientId: order.patient_id,
+      lineIds: order.invoice_line_ids || [],
+      sourceTable: 'lab_orders',
+      sourceId: order.id,
+      source: order.source,
+      priority: order.priority,
+      paymentOverrideReason,
+      actor,
+      req,
+      module: 'lab',
+      gate: 'lab_sample_collected',
+    });
   }
 
   const patch = {
@@ -480,7 +499,17 @@ export async function listWorklist({ status = null, pendingOnly = true } = {}) {
     if (fallback.error) throw fallback.error;
     return fallback.data || [];
   }
-  return (data || []).map((o) => ({ ...o, status: normalizeOrderStatus(o.status) }));
+  const rows = (data || []).map((o) => ({ ...o, status: normalizeOrderStatus(o.status) }));
+  const enriched = [];
+  for (const o of rows) {
+    const payment = await paymentStatusForSource({
+      lineIds: o.invoice_line_ids || [],
+      sourceTable: 'lab_orders',
+      sourceId: o.id,
+    });
+    enriched.push({ ...o, payment });
+  }
+  return enriched;
 }
 
 export async function listCatalogue() {

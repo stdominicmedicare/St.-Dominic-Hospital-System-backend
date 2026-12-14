@@ -7,6 +7,7 @@ import { validatePassword } from '../utils/passwordPolicy.js';
 import { writeAuditLog } from './auditService.js';
 import { toHmsRole, PORTAL_MATRIX, HMS_ROLES } from '../permissions/hmsRoles.js';
 import { unlockAccount } from './loginSecurityService.js';
+import { defaultJobTitleForRole, resolveJobTitle } from '../utils/jobTitles.js';
 
 const STAFF_SELECT = [
   'id',
@@ -14,6 +15,7 @@ const STAFF_SELECT = [
   'full_name',
   'phone',
   'role',
+  'job_title',
   'department',
   'is_active',
   'can_access_hiv',
@@ -40,8 +42,23 @@ export const HMS_TO_APP_ROLE = {
   Laboratory: 'Laboratory',
   Pharmacy: 'Pharmacy',
   Accounts: 'Accounts',
+  HIVCounsellor: 'HIVCounsellor',
+  ARTDoctor: 'ARTDoctor',
+  BloodBankStaff: 'BloodBankStaff',
+  AmbulanceDriver: 'AmbulanceDriver',
+  ICUNurse: 'ICUNurse',
+  VolunteerCoordinator: 'VolunteerCoordinator',
+  Volunteer: 'Volunteer',
+  Patient: 'Patient',
   // Legacy UI labels
   'Clinical staff': 'Doctor',
+  'HIV counsellor': 'HIVCounsellor',
+  'ART doctor': 'ARTDoctor',
+  'Blood bank staff': 'BloodBankStaff',
+  'Ambulance driver': 'AmbulanceDriver',
+  'ICU nurse': 'ICUNurse',
+  'Volunteer coordinator': 'VolunteerCoordinator',
+  'Reception / Records': 'Clerk',
 };
 
 const DEACTIVATE_BAN = '876000h';
@@ -67,6 +84,29 @@ function mapHmsOrAppRole(input) {
   if (!input) return null;
   if (HMS_TO_APP_ROLE[input]) return HMS_TO_APP_ROLE[input];
   if (Object.values(HMS_TO_APP_ROLE).includes(input)) return input;
+  // Allow raw extended app roles
+  if (
+    [
+      'HIVCounsellor',
+      'ARTDoctor',
+      'BloodBankStaff',
+      'AmbulanceDriver',
+      'ICUNurse',
+      'VolunteerCoordinator',
+      'Volunteer',
+      'Patient',
+      'Admin',
+      'Clerk',
+      'Nurse',
+      'Doctor',
+      'Midwife',
+      'Laboratory',
+      'Pharmacy',
+      'Accounts',
+    ].includes(input)
+  ) {
+    return input;
+  }
   return null;
 }
 
@@ -74,9 +114,11 @@ function enrichUser(row) {
   if (!row) return null;
   const locked =
     row.locked_until && new Date(row.locked_until).getTime() > Date.now();
+  const hms = toHmsRole(row.role);
   return {
     ...row,
-    hms_role: toHmsRole(row.role),
+    hms_role: hms,
+    job_title: row.job_title || defaultJobTitleForRole(hms || row.role, row),
     status: !row.is_active ? 'suspended' : locked ? 'locked' : 'active',
     locked: Boolean(locked),
   };
@@ -104,10 +146,12 @@ export function getPermissionMatrixPayload() {
       flag: 'Flag needed',
     },
     notes: {
-      hiv: 'HIV requires can_access_hiv flag for clinical roles; Administrator sees counts only.',
+      hiv: 'HIV requires can_access_hiv flag; HIVCounsellor/ARTDoctor are matrix roles with HIV portal limits.',
       reports: 'Export requires can_export_reports (Administrator always allowed).',
       lab_verify: 'Lab result verify requires can_verify_lab.',
       discounts: 'Waivers/discounts require can_give_discounts.',
+      extended:
+        'REQ-40: BloodBankStaff, AmbulanceDriver, ICUNurse, Volunteer/Coordinator, Patient are matrixed with module limits.',
     },
   };
 }
@@ -159,7 +203,7 @@ export async function listStaffUsers({ q, role, status } = {}) {
   }
 
   let { data, error } = await query;
-  if (error && /column|does not exist|require_password|mfa_required|locked_until|failed_login|department|last_login/i.test(error.message || '')) {
+  if (error && /column|does not exist|require_password|mfa_required|locked_until|failed_login|department|last_login|job_title/i.test(error.message || '')) {
     // Pre–Phase 5 DB: fall back to core columns
     let fallback = supabase
       .from('profiles')
@@ -197,12 +241,21 @@ export async function createStaffUser(payload, actor, req) {
   const full_name = String(payload.full_name || '').trim();
   const phone = payload.phone ? String(payload.phone).trim() : null;
   const department = payload.department ? String(payload.department).trim() : null;
-  const appRole = mapHmsOrAppRole(payload.role || payload.hms_role);
+  let appRole = mapHmsOrAppRole(payload.role || payload.hms_role);
+  const titleOpt = payload.job_title ? resolveJobTitle(payload.job_title) : null;
+  if (titleOpt) {
+    appRole = mapHmsOrAppRole(titleOpt.role) || appRole;
+  }
   if (!email || !appRole) {
     throw Object.assign(new Error('Email and role are required'), { status: 400 });
   }
   if (!full_name) {
     throw Object.assign(new Error('Full name is required'), { status: 400 });
+  }
+  if (payload.job_title && !titleOpt) {
+    throw Object.assign(new Error(`Job title must match a defined role label: ${payload.job_title}`), {
+      status: 400,
+    });
   }
 
   let password = payload.password;
@@ -230,12 +283,20 @@ export async function createStaffUser(payload, actor, req) {
   if (authError) throw Object.assign(new Error(authError.message), { status: 400 });
 
   const now = new Date().toISOString();
+  const hivFromTitle = Boolean(titleOpt?.flags?.can_access_hiv);
+  const jobTitle =
+    (titleOpt && titleOpt.title) ||
+    payload.job_title ||
+    defaultJobTitleForRole(toHmsRole(appRole) || appRole, {
+      can_access_hiv: Boolean(payload.can_access_hiv) || hivFromTitle,
+    });
   const profileUpdate = {
     role: appRole,
     full_name,
     phone,
     department,
-    can_access_hiv: Boolean(payload.can_access_hiv),
+    job_title: jobTitle,
+    can_access_hiv: Boolean(payload.can_access_hiv) || hivFromTitle,
     can_verify_lab: Boolean(payload.can_verify_lab),
     can_give_discounts: Boolean(payload.can_give_discounts),
     can_export_reports:
@@ -247,10 +308,17 @@ export async function createStaffUser(payload, actor, req) {
     updated_at: now,
   };
 
-  const { error: upErr } = await supabase
+  let { error: upErr } = await supabase
     .from('profiles')
     .update(profileUpdate)
     .eq('id', authData.user.id);
+  if (upErr && /job_title|column .* does not exist/i.test(upErr.message)) {
+    const { job_title: _jt, ...withoutTitle } = profileUpdate;
+    ({ error: upErr } = await supabase
+      .from('profiles')
+      .update(withoutTitle)
+      .eq('id', authData.user.id));
+  }
   if (upErr) throw new Error(upErr.message);
 
   const { data: profile } = await supabase
@@ -316,6 +384,28 @@ export async function updateStaffUser(userId, payload, actor, req) {
   if (payload.department !== undefined) {
     updates.department = payload.department ? String(payload.department).trim() : null;
   }
+  if (payload.job_title !== undefined) {
+    const titleOpt = resolveJobTitle(payload.job_title);
+    if (payload.job_title && !titleOpt) {
+      throw Object.assign(new Error(`Job title must match a defined role label: ${payload.job_title}`), {
+        status: 400,
+      });
+    }
+    if (titleOpt) {
+      updates.job_title = titleOpt.title;
+      const mapped = mapHmsOrAppRole(titleOpt.role);
+      if (mapped && mapped !== before.role) {
+        permissionBefore.role = before.role;
+        permissionAfter.role = mapped;
+        updates.role = mapped;
+      }
+      if (titleOpt.flags?.can_access_hiv) {
+        updates.can_access_hiv = true;
+      }
+    } else {
+      updates.job_title = null;
+    }
+  }
   if (payload.email !== undefined) {
     const email = String(payload.email || '').trim().toLowerCase();
     const { error: authError } = await supabase.auth.admin.updateUserById(userId, { email });
@@ -364,12 +454,23 @@ export async function updateStaffUser(userId, payload, actor, req) {
     updates.is_active = payload.is_active;
   }
 
-  const { data: after, error } = await supabase
+  let { data: after, error } = await supabase
     .from('profiles')
     .update(updates)
     .eq('id', userId)
     .select(STAFF_SELECT)
     .single();
+  if (error && /job_title|column .* does not exist/i.test(error.message || '')) {
+    const { job_title: _jt, ...withoutTitle } = updates;
+    ({ data: after, error } = await supabase
+      .from('profiles')
+      .update(withoutTitle)
+      .eq('id', userId)
+      .select(
+        'id, email, full_name, phone, role, department, is_active, can_access_hiv, can_verify_lab, can_give_discounts, can_export_reports, require_password_change, mfa_required, failed_login_count, locked_until, last_login_at, password_changed_at, created_at, updated_at'
+      )
+      .single());
+  }
   if (error) throw new Error(error.message);
 
   if (typeof payload.is_active === 'boolean' && payload.is_active !== before.is_active) {

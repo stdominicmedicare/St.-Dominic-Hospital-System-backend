@@ -2,6 +2,7 @@
  * Phase 3 HMS controllers — ANC, Maternity, PNC, Immunization, Family planning.
  */
 import * as mch from '../services/mchService.js';
+import { canAccessHiv, maskPregnancyHiv } from '../utils/hivPrivacy.js';
 
 function actorFrom(req) {
   return {
@@ -29,14 +30,15 @@ export async function ancKpis(req, res) {
 
 export async function ancList(req, res) {
   try {
-    res.json(
-      await mch.listPregnancies({
-        status: req.query.status || 'active',
-        q: req.query.q || '',
-        patientId: req.query.patient_id || null,
-        includeReferred: req.query.include_referred === '1',
-      })
-    );
+    const rows = await mch.listPregnancies({
+      status: req.query.status || 'active',
+      q: req.query.q || '',
+      patientId: req.query.patient_id || null,
+      includeReferred: req.query.include_referred === '1',
+    });
+    // REQ-35: mask HIV status unless can_access_hiv
+    const allowed = canAccessHiv(req);
+    res.json((rows || []).map((r) => maskPregnancyHiv(r, allowed)));
   } catch (err) {
     handle(err, res);
   }
@@ -106,19 +108,15 @@ export async function maternityKpis(req, res) {
 export async function maternityBoard(req, res) {
   try {
     const board = await mch.listLabourBoard();
-    // REQ-7: field-level HIV gate (same flag as PortalGuard / HivPortal)
-    const canHiv = Boolean(req.profile?.can_access_hiv) || req.role === 'Administrator';
+    // REQ-7 / REQ-35: field-level HIV gate (same flag as PortalGuard / HivPortal)
+    const canHiv = canAccessHiv(req);
     if (canHiv) return res.json(board);
     res.json(
       (board || []).map((row) => {
         if (!row?.pregnancy) return row;
         return {
           ...row,
-          pregnancy: {
-            ...row.pregnancy,
-            hiv_status: null,
-            hiv_restricted: true,
-          },
+          pregnancy: maskPregnancyHiv(row.pregnancy, false),
         };
       })
     );

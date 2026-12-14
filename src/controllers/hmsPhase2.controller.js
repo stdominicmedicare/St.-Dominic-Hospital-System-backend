@@ -224,12 +224,14 @@ export async function labAdvance(req, res) {
       toStatus: req.body.status,
       sampleId: req.body.sample_id,
       sampleType: req.body.sample_type,
+      paymentOverrideReason: req.body.payment_override_reason || null,
       actor: actorFrom(req),
       req,
     });
     res.json(data);
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    const status = err.code === 'PAYMENT_REQUIRED' ? 402 : 400;
+    res.status(status).json({ error: err.message, code: err.code || undefined });
   }
 }
 
@@ -307,12 +309,14 @@ export async function pharmacyDispense(req, res) {
     const result = await dispensePrescription({
       prescriptionId: req.params.id,
       partialQuantities: req.body?.partial_quantities || null,
+      paymentOverrideReason: req.body?.payment_override_reason || null,
       actor: actorFrom(req),
       req,
     });
     res.json(result);
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    const status = err.code === 'PAYMENT_REQUIRED' ? 402 : 400;
+    res.status(status).json({ error: err.message, code: err.code || undefined });
   }
 }
 

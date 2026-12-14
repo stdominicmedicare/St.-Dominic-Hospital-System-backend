@@ -10,17 +10,21 @@ import {
   getDonationRequests,
   acceptDonationRequest,
   getMyDonations,
+  getFollowupTasks,
+  patchFollowupTask,
 } from '../controllers/volunteer.controller.js';
 
 const router = Router();
 
 router.use(authMiddleware);
-router.use(requireRole('Volunteer'));
+router.use(requireRole('Volunteer', 'VolunteerCoordinator', 'Admin'));
 
 router.get('/profile', getProfile);
 router.patch('/availability', updateAvailability);
 router.get('/donation-requests', getDonationRequests);
 router.post('/donation-requests/:id/accept', acceptDonationRequest);
 router.get('/donations', getMyDonations);
+router.get('/followup-tasks', getFollowupTasks);
+router.patch('/followup-tasks/:id', patchFollowupTask);
 
 export default router;

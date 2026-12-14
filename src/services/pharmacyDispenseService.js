@@ -6,6 +6,10 @@ import { createEncounter } from './encounterService.js';
 import { dispenseFefo } from './stockService.js';
 import { addChargeLine } from './billingService.js';
 import { writeAuditLog } from './auditService.js';
+import {
+  assertPayBeforeAllowed,
+  paymentStatusForSource,
+} from './paymentPolicyService.js';
 
 /**
  * Snapshot allergies / weight / pregnancy / key labs for prescribe safety (REQ-5).
@@ -169,6 +173,53 @@ export async function createPrescription({
     .select('*');
   if (iErr) throw iErr;
 
+  // REQ-14: charge at prescribe time so Billing can collect before dispense
+  const lineIds = [];
+  for (const it of inserted || []) {
+    let unitPrice = 0;
+    let medName = it.medication_text || 'Medicine';
+    if (it.medicine_id) {
+      const { data: med } = await supabase
+        .from('medicines')
+        .select('name, selling_price, price_per_unit')
+        .eq('id', it.medicine_id)
+        .maybeSingle();
+      if (med) {
+        medName = med.name || medName;
+        unitPrice = Number(med.selling_price ?? med.price_per_unit ?? 0) || 0;
+      }
+    }
+    try {
+      const { line } = await addChargeLine({
+        patientId,
+        opdVisitId: opdVisitId || null,
+        description: `Drug: ${medName}`,
+        quantity: Number(it.quantity) || 1,
+        unitPrice,
+        sourceModule: 'pharmacy',
+        sourceTable: 'prescriptions',
+        sourceId: rx.id,
+        createdBy: actor.id || null,
+        actor,
+        req,
+      });
+      if (line?.id) lineIds.push(line.id);
+    } catch {
+      /* billing optional if invoice locked — dispense gate will surface */
+    }
+  }
+
+  if (lineIds.length) {
+    const { error: lineErr } = await supabase
+      .from('prescriptions')
+      .update({ invoice_line_ids: lineIds, updated_at: new Date().toISOString() })
+      .eq('id', rx.id);
+    if (lineErr && !/invoice_line_ids|column .* does not exist/i.test(lineErr.message)) {
+      throw lineErr;
+    }
+    rx = { ...rx, invoice_line_ids: lineIds };
+  }
+
   await writeAuditLog({
     actorId: actor.id || null,
     actorEmail: actor.email || null,
@@ -178,11 +229,11 @@ export async function createPrescription({
     resourceId: rx.id,
     patientId,
     module: 'pharmacy',
-    after: { ...rx, items: inserted },
+    after: { ...rx, items: inserted, invoice_line_ids: lineIds },
     req,
   });
 
-  return { ...rx, items: inserted };
+  return { ...rx, items: inserted, invoice_line_ids: lineIds };
 }
 
 export async function listToDispense() {
@@ -215,11 +266,21 @@ export async function listToDispense() {
     byRx[it.prescription_id].push(it);
   }
 
-  return (list || []).map((r) => ({
-    ...r,
-    patient: patientMap[r.patient_id] || null,
-    items: byRx[r.id] || [],
-  }));
+  const enriched = [];
+  for (const r of list || []) {
+    const payment = await paymentStatusForSource({
+      lineIds: r.invoice_line_ids || [],
+      sourceTable: 'prescriptions',
+      sourceId: r.id,
+    });
+    enriched.push({
+      ...r,
+      patient: patientMap[r.patient_id] || null,
+      items: byRx[r.id] || [],
+      payment,
+    });
+  }
+  return enriched;
 }
 
 /**
@@ -230,6 +291,7 @@ export async function dispensePrescription({
   actor = {},
   req = null,
   partialQuantities = null,
+  paymentOverrideReason = null,
 }) {
   const { data: rx } = await supabase.from('prescriptions').select('*').eq('id', prescriptionId).single();
   if (!rx) throw new Error('Prescription not found');
@@ -237,6 +299,27 @@ export async function dispensePrescription({
   if (!['pending', 'active'].includes(rx.status)) {
     throw new Error('Prescription is not awaiting dispense');
   }
+
+  // REQ-14: pay-before gate (charges should already exist from prescribe)
+  await assertPayBeforeAllowed({
+    patientId: rx.patient_id,
+    lineIds: rx.invoice_line_ids || [],
+    sourceTable: 'prescriptions',
+    sourceId: rx.id,
+    source: rx.source,
+    paymentOverrideReason,
+    actor,
+    req,
+    module: 'pharmacy',
+    gate: 'pharmacy_dispense',
+  });
+
+  const { data: existingLines } = await supabase
+    .from('invoice_lines')
+    .select('id')
+    .eq('source_table', 'prescriptions')
+    .eq('source_id', prescriptionId);
+  const alreadyCharged = (existingLines || []).length > 0;
 
   const { data: items } = await supabase
     .from('prescription_items')
@@ -316,25 +399,28 @@ export async function dispensePrescription({
       .eq('id', medicineId)
       .single();
 
-    const unitPrice =
-      allocations[0]?.selling_price ??
-      med?.selling_price ??
-      med?.price_per_unit ??
-      0;
+    // Charge at prescribe (REQ-14). Only bill here for legacy Rx without pre-charges.
+    if (!alreadyCharged) {
+      const unitPrice =
+        allocations[0]?.selling_price ??
+        med?.selling_price ??
+        med?.price_per_unit ??
+        0;
 
-    await addChargeLine({
-      patientId: rx.patient_id,
-      opdVisitId: rx.opd_visit_id || null,
-      description: `Drug: ${med?.name || item.medication_text || 'Medicine'}`,
-      quantity: take,
-      unitPrice,
-      sourceModule: 'pharmacy',
-      sourceTable: 'prescriptions',
-      sourceId: prescriptionId,
-      createdBy: actor.id || null,
-      actor,
-      req,
-    });
+      await addChargeLine({
+        patientId: rx.patient_id,
+        opdVisitId: rx.opd_visit_id || null,
+        description: `Drug: ${med?.name || item.medication_text || 'Medicine'}`,
+        quantity: take,
+        unitPrice,
+        sourceModule: 'pharmacy',
+        sourceTable: 'prescriptions',
+        sourceId: prescriptionId,
+        createdBy: actor.id || null,
+        actor,
+        req,
+      });
+    }
 
     allAllocations.push({ item_id: item.id, medicine_id: medicineId, allocations });
   }

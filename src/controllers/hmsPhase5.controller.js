@@ -23,6 +23,35 @@ import {
 } from '../services/exportService.js';
 import { supabase } from '../config/supabase.js';
 import { MAX_FAILED_LOGINS, LOCKOUT_MINUTES } from '../services/loginSecurityService.js';
+import { listSecurityAlerts, updateSecurityAlert } from '../services/securityAlertService.js';
+import {
+  getDataProtectionSettings,
+  updateDataProtectionSettings,
+  listSubjectRequests,
+  createSubjectRequest,
+  updateSubjectRequest,
+} from '../services/dataProtectionService.js';
+import { JOB_TITLE_OPTIONS } from '../utils/jobTitles.js';
+
+async function enrichAuditActors(logs) {
+  const ids = [...new Set((logs || []).map((l) => l.actor_id).filter(Boolean))];
+  if (!ids.length) return logs || [];
+  const { data: profiles } = await supabase
+    .from('profiles')
+    .select('id, full_name, email')
+    .in('id', ids);
+  const map = Object.fromEntries((profiles || []).map((p) => [p.id, p]));
+  return (logs || []).map((l) => {
+    const p = l.actor_id ? map[l.actor_id] : null;
+    return {
+      ...l,
+      actor_full_name: p?.full_name || null,
+      actor_display: p?.full_name
+        ? `${p.full_name} · ${String(l.actor_id).slice(0, 8)}`
+        : l.actor_email || l.actor_id || '—',
+    };
+  });
+}
 
 function actorFrom(req) {
   return { id: req.user?.id, email: req.user?.email, role: req.role };
@@ -225,9 +254,10 @@ export async function auditList(req, res) {
     }
 
     if (result.error) throw new Error(result.error.message);
+    const logs = await enrichAuditActors(result.data || []);
     res.json({
-      logs: result.data || [],
-      count: result.count ?? (result.data || []).length,
+      logs,
+      count: result.count ?? logs.length,
       immutable: true,
       note: 'Audit log is append-only. Edit/delete are blocked in the database for all roles including Administrator.',
     });
@@ -237,7 +267,8 @@ export async function auditList(req, res) {
 }
 
 function formatAuditRows(logs) {
-  const headers = ['Time', 'User', 'Role', 'Action', 'Module', 'Record', 'Details', 'IP', 'Device'];
+  // REQ-93: full name + user ID everywhere
+  const headers = ['Time', 'Full name', 'User ID', 'Email', 'Role', 'Action', 'Module', 'Record', 'Details', 'IP', 'Device'];
   const rows = (logs || []).map((l) => {
     const details =
       l.metadata?.summary ||
@@ -246,7 +277,9 @@ function formatAuditRows(logs) {
         : JSON.stringify(l.metadata || {}));
     return [
       l.created_at,
-      l.actor_email || l.actor_id || '—',
+      l.actor_full_name || '',
+      l.actor_id || '',
+      l.actor_email || '',
       l.actor_role || '',
       l.action,
       l.module || l.metadata?.module || '',
@@ -272,7 +305,8 @@ export async function auditExport(req, res) {
       offset: 0,
     });
     if (error) throw new Error(error.message);
-    const { headers, rows } = formatAuditRows(data);
+    const enriched = await enrichAuditActors(data);
+    const { headers, rows } = formatAuditRows(enriched);
 
     await writeAuditLog({
       actorId: req.user.id,
@@ -352,4 +386,83 @@ export async function auditMutateRejected(_req, res) {
     error: 'Audit log is append-only. Edit and delete are forbidden for all roles including Administrator.',
     code: 'AUDIT_IMMUTABLE',
   });
+}
+
+// ---------- REQ-148 alerts · REQ-94 titles · REQ-197 DP/SAR ----------
+
+export async function securityAlertsList(req, res) {
+  try {
+    const data = await listSecurityAlerts({
+      status: req.query.status || null,
+      limit: Number(req.query.limit) || 100,
+    });
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function securityAlertsPatch(req, res) {
+  try {
+    const row = await updateSecurityAlert({
+      id: req.params.id,
+      status: req.body.status,
+      ownerId: req.body.owner_id,
+      ownerName: req.body.owner_name,
+      actor: actorFrom(req),
+    });
+    res.json(row);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+export async function dataProtectionGet(_req, res) {
+  try {
+    res.json(await getDataProtectionSettings());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function dataProtectionPatch(req, res) {
+  try {
+    res.json(await updateDataProtectionSettings(req.body || {}, actorFrom(req)));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+export async function subjectRequestsList(req, res) {
+  try {
+    res.json(
+      await listSubjectRequests({
+        status: req.query.status || null,
+        limit: Number(req.query.limit) || 100,
+      })
+    );
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function subjectRequestsCreate(req, res) {
+  try {
+    const row = await createSubjectRequest(req.body || {}, actorFrom(req));
+    res.status(201).json(row);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+export async function subjectRequestsPatch(req, res) {
+  try {
+    res.json(await updateSubjectRequest(req.params.id, req.body || {}));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+export async function jobTitlesList(_req, res) {
+  res.json({ titles: JOB_TITLE_OPTIONS });
 }

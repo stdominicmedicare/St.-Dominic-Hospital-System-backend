@@ -438,5 +438,13 @@ router.delete('/security/audit/:id', requirePortal('security'), p5.auditMutateRe
 router.get('/security/backups', requirePortal('security'), p5.backupsStatus);
 router.post('/security/backups/run', requirePortal('security'), p5.backupsRunNow);
 router.post('/security/backups/test-restore', requirePortal('security'), p5.backupsTestRestore);
+router.get('/security/alerts', requirePortal('security'), p5.securityAlertsList);
+router.patch('/security/alerts/:id', requirePortal('security', { minLevel: 'edit' }), p5.securityAlertsPatch);
+router.get('/security/data-protection', requirePortal('security'), p5.dataProtectionGet);
+router.patch('/security/data-protection', requirePortal('security', { minLevel: 'edit' }), p5.dataProtectionPatch);
+router.get('/security/subject-requests', requirePortal('security'), p5.subjectRequestsList);
+router.post('/security/subject-requests', requirePortal('security', { minLevel: 'edit' }), p5.subjectRequestsCreate);
+router.patch('/security/subject-requests/:id', requirePortal('security', { minLevel: 'edit' }), p5.subjectRequestsPatch);
+router.get('/users/job-titles', requirePortal('roles'), p5.jobTitlesList);
 
 export default router;

@@ -1,8 +1,12 @@
 /**
  * Volunteer module: blood donation volunteer. Profile, availability, view requests, accept, donation history.
- * All operations require Volunteer role.
+ * REQ-173: minimized missed-visit follow-up tasks (no diagnosis / no HIV).
  */
 import { supabase } from '../config/supabase.js';
+import {
+  listVolunteerFollowupTasks,
+  updateVolunteerFollowupTask,
+} from '../services/volunteerFollowupService.js';
 
 const BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-'];
 
@@ -187,5 +191,29 @@ export async function getMyDonations(req, res) {
     res.json(list);
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+}
+
+/** REQ-173: list minimized follow-up tasks (name, phone, landmark, reason only). */
+export async function getFollowupTasks(req, res) {
+  try {
+    const data = await listVolunteerFollowupTasks({
+      status: req.query.status || 'open',
+      limit: Number(req.query.limit) || 50,
+    });
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function patchFollowupTask(req, res) {
+  try {
+    const row = await updateVolunteerFollowupTask(req.params.id, {
+      status: req.body.status,
+    });
+    res.json(row);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
   }
 }
