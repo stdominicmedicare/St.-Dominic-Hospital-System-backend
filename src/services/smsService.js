@@ -159,6 +159,39 @@ export async function sendSms({ to, body, meta = {} }) {
   }
 }
 
+/** Clinics whose name must not appear in patient-facing SMS (REQ-38). */
+const SENSITIVE_CLINICS = new Set([
+  'hiv',
+  'hts',
+  'art',
+  'anc',
+  'maternity',
+  'pnc',
+  'fp',
+  'family_planning',
+  'family-planning',
+  'sti',
+  'tb',
+]);
+
+/**
+ * Neutral clinic label for SMS / receipts (REQ-38).
+ * Sensitive clinics → "Special clinic"; others keep a readable label.
+ */
+export function neutralClinicLabel(clinic) {
+  const raw = String(clinic || 'clinic').trim();
+  const key = raw.toLowerCase().replace(/\s+/g, '_');
+  if (SENSITIVE_CLINICS.has(key) || SENSITIVE_CLINICS.has(raw.toLowerCase())) {
+    return 'Special clinic';
+  }
+  if (!raw) return 'Clinic';
+  // Keep short clinic codes uppercase (OPD); title-case longer names
+  if (raw.length <= 4 && !raw.includes(' ') && !raw.includes('_')) return raw.toUpperCase();
+  return raw
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
 export function appointmentReminderBody({ clinic, scheduledAt, patientName }) {
   const when = scheduledAt
     ? new Date(scheduledAt).toLocaleString('en-GB', {
@@ -170,6 +203,6 @@ export function appointmentReminderBody({ clinic, scheduledAt, patientName }) {
       })
     : 'your appointment time';
   const who = patientName ? `${patientName}, ` : '';
-  const clinicLabel = (clinic || 'clinic').toUpperCase();
+  const clinicLabel = neutralClinicLabel(clinic);
   return `${who}reminder: ${clinicLabel} appointment at St Dominic on ${when}. Please arrive on time.`;
 }

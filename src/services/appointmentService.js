@@ -6,6 +6,7 @@ import { supabase } from '../config/supabase.js';
 import { createEncounter, updateEncounterStatus } from './encounterService.js';
 import { writeAuditLog } from './auditService.js';
 import { appointmentReminderBody, sendSms, smsConfig } from './smsService.js';
+import { normalizeCallOutcome } from './defaulterRules.js';
 
 export const CLINICS = ['opd', 'anc', 'pnc', 'immunization', 'fp', 'hiv'];
 export const HMS_STATUSES = ['booked', 'reminded', 'arrived', 'seen', 'missed'];
@@ -385,9 +386,57 @@ export async function listAppointments({
     }
     const fallback = await q2;
     if (fallback.error) throw fallback.error;
-    return fallback.data || [];
+    return (fallback.data || []).map((r) =>
+      defaulters || r.hms_status === 'missed'
+        ? { ...r, list_label: 'Missed / defaulters', defaulter_kind: 'appointment_missed' }
+        : r
+    );
   }
-  return data || [];
+  return (data || []).map((r) =>
+    defaulters || r.hms_status === 'missed'
+      ? { ...r, list_label: 'Missed / defaulters', defaulter_kind: 'appointment_missed' }
+      : r
+  );
+}
+
+/** REQ-21: record tracing call outcome on a missed appointment. */
+export async function recordAppointmentCallOutcome({
+  id,
+  callOutcome,
+  notes = null,
+  actor = {},
+  req = null,
+} = {}) {
+  const outcome = normalizeCallOutcome(callOutcome);
+  if (!outcome) throw new Error('call_outcome is required');
+  const { data: before, error: bErr } = await supabase.from('appointments').select('*').eq('id', id).single();
+  if (bErr || !before) throw new Error('Appointment not found');
+  const now = new Date().toISOString();
+  const { data, error } = await supabase
+    .from('appointments')
+    .update({
+      call_outcome: outcome,
+      call_outcome_at: now,
+      call_outcome_notes: notes || null,
+      updated_at: now,
+    })
+    .eq('id', id)
+    .select('*')
+    .single();
+  if (error) throw error;
+  await writeAuditLog({
+    ...actorMeta(actor),
+    action: 'edit',
+    resourceType: 'appointment',
+    resourceId: id,
+    patientId: data.patient_id,
+    module: 'appointments',
+    before,
+    after: data,
+    metadata: { call_outcome: outcome },
+    req,
+  });
+  return data;
 }
 
 /**
@@ -492,6 +541,8 @@ export async function sendAppointmentReminders({
       mocked: Boolean(send.mocked),
       providerMessageId: send.providerMessageId,
       to: send.to,
+      // REQ-38 evidence: include body preview (neutral clinic wording)
+      body,
     });
   }
 

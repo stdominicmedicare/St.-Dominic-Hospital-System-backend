@@ -25,6 +25,7 @@ import {
   pncDangerUrgent,
   addDays,
 } from './mchRules.js';
+import { isAncVisitDefaulter, normalizeCallOutcome } from './defaulterRules.js';
 
 function todayStr() {
   return new Date().toISOString().slice(0, 10);
@@ -79,13 +80,23 @@ export async function getAncKpis() {
   }
   const today = todayStr();
   const [active, visits, high, due] = await Promise.all([
-    supabase.from('anc_pregnancies').select('id', { count: 'exact', head: true }).eq('status', 'active'),
-    supabase.from('anc_visits').select('id', { count: 'exact', head: true }).eq('visit_date', today),
-    supabase.from('anc_pregnancies').select('id', { count: 'exact', head: true }).eq('status', 'active').eq('high_risk', true),
     supabase
       .from('anc_pregnancies')
       .select('id', { count: 'exact', head: true })
       .eq('status', 'active')
+      .is('referred_to_maternity_at', null),
+    supabase.from('anc_visits').select('id', { count: 'exact', head: true }).eq('visit_date', today),
+    supabase
+      .from('anc_pregnancies')
+      .select('id', { count: 'exact', head: true })
+      .eq('status', 'active')
+      .is('referred_to_maternity_at', null)
+      .eq('high_risk', true),
+    supabase
+      .from('anc_pregnancies')
+      .select('id', { count: 'exact', head: true })
+      .eq('status', 'active')
+      .is('referred_to_maternity_at', null)
       .lte('edd', addDays(today, 14))
       .gte('edd', today),
   ]);
@@ -97,13 +108,24 @@ export async function getAncKpis() {
   };
 }
 
-export async function listPregnancies({ status = 'active', q = '' } = {}) {
+export async function listPregnancies({
+  status = 'active',
+  q = '',
+  patientId = null,
+  /** REQ-23: active ANC "today" list excludes maternity referrals unless includeReferred. */
+  includeReferred = false,
+} = {}) {
   let query = supabase
     .from('anc_pregnancies')
     .select('*')
     .order('created_at', { ascending: false })
     .limit(100);
   if (status && status !== 'all') query = query.eq('status', status);
+  if (patientId) query = query.eq('patient_id', patientId);
+  // Exclude transferred/admitted mothers from active ANC queues (keep audit via referred_to_maternity_at).
+  if (status === 'active' && !includeReferred) {
+    query = query.is('referred_to_maternity_at', null);
+  }
   const { data, error } = await query;
   if (error) throw error;
   const rows = data || [];
@@ -353,19 +375,57 @@ export async function saveAncVisit(body = {}, actor = {}, req = null) {
 
 export async function listAncDefaulters() {
   const today = todayStr();
+  // Same definition as isAncVisitDefaulter (REQ-21): active + not referred + missed next_visit_date.
   const active = await listPregnancies({ status: 'active' });
   const defaulters = [];
   for (const p of active) {
+    if (!isAncVisitDefaulter(p, today)) continue;
     const next = p.latest_visit?.next_visit_date;
-    if (next && next < today) {
-      defaulters.push({
-        ...p,
-        days_late: daysLate(next, today),
-        missed_date: next,
-      });
-    }
+    defaulters.push({
+      ...p,
+      days_late: daysLate(next, today),
+      missed_date: next,
+      list_label: 'Missed / defaulters',
+      defaulter_kind: 'anc_next_visit',
+    });
   }
   return defaulters.sort((a, b) => b.days_late - a.days_late);
+}
+
+/** REQ-21: record tracing call outcome on an ANC defaulter pregnancy. */
+export async function recordAncDefaulterCall(pregnancyId, body = {}, actor = {}, req = null) {
+  const outcome = normalizeCallOutcome(body.call_outcome || body.outcome);
+  if (!outcome) throw new Error('call_outcome is required');
+  const { data: before } = await supabase.from('anc_pregnancies').select('*').eq('id', pregnancyId).single();
+  if (!before) throw new Error('Pregnancy not found');
+  const now = new Date().toISOString();
+  const { data, error } = await supabase
+    .from('anc_pregnancies')
+    .update({
+      defaulter_call_outcome: outcome,
+      defaulter_call_outcome_at: now,
+      defaulter_call_notes: body.notes || body.call_outcome_notes || null,
+      updated_at: now,
+    })
+    .eq('id', pregnancyId)
+    .select('*')
+    .single();
+  if (error) throw error;
+  await writeAuditLog({
+    actorId: actor.id,
+    actorEmail: actor.email,
+    actorRole: actor.role,
+    action: 'update',
+    resourceType: 'anc_pregnancy',
+    resourceId: pregnancyId,
+    patientId: before.patient_id,
+    module: 'anc',
+    before,
+    after: data,
+    metadata: { defaulter_call_outcome: outcome },
+    req,
+  });
+  return data;
 }
 
 export async function referToMaternity(pregnancyId, actor = {}, req = null) {
@@ -496,14 +556,30 @@ export async function admitToLabour(body = {}, actor = {}, req = null) {
   const { data, error } = await supabase.from('maternity_admissions').insert(payload).select('*').single();
   if (error) throw error;
 
+  // REQ-23: stamp referral so mother drops off active ANC "today" list (status stays active until delivery).
   if (pregnancyId) {
+    const referredAt = new Date().toISOString();
     await supabase
       .from('anc_pregnancies')
       .update({
-        referred_to_maternity_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
+        referred_to_maternity_at: referredAt,
+        updated_at: referredAt,
       })
       .eq('id', pregnancyId);
+    await writeAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      actorRole: actor.role,
+      action: 'update',
+      resourceType: 'anc_pregnancy',
+      resourceId: pregnancyId,
+      patientId: body.patient_id,
+      module: 'maternity',
+      before: pregnancy,
+      after: { ...(pregnancy || {}), referred_to_maternity_at: referredAt },
+      metadata: { referred_to_maternity: true, via: 'admit_to_labour' },
+      req,
+    });
   }
 
   const encounter = await createEncounter({
@@ -1079,7 +1155,12 @@ export async function upsertImmunizationSchedule(body = {}, actor = {}, req = nu
   return data;
 }
 
-export async function listVaccineCards({ status = null, overdueOnly = false } = {}) {
+export async function listVaccineCards({
+  status = null,
+  overdueOnly = false,
+  /** REQ-17: newborn / BCG-OPV0 due queue for midwives. */
+  newbornOnly = false,
+} = {}) {
   const today = todayStr();
   // Refresh overdue statuses
   await supabase
@@ -1100,11 +1181,23 @@ export async function listVaccineCards({ status = null, overdueOnly = false } = 
     .select('*')
     .order('due_date', { ascending: true })
     .limit(200);
-  if (overdueOnly) q = q.eq('status', 'overdue');
-  else if (status) q = q.eq('status', status);
+  if (newbornOnly) {
+    // Birth doses still pending (or overdue) — clear "new births / BCG-OPV0 due" list.
+    q = q
+      .in('vaccine_code', ['BCG', 'OPV0', 'OPV-0', 'OPV_0'])
+      .in('status', ['upcoming', 'due', 'overdue']);
+  } else if (overdueOnly) {
+    q = q.eq('status', 'overdue');
+  } else if (status) {
+    q = q.eq('status', status);
+  }
   const { data, error } = await q;
   if (error) throw error;
-  const rows = data || [];
+  let rows = data || [];
+  // Normalize OPV0 code variants already filtered; keep birth-window children first.
+  if (newbornOnly) {
+    rows = rows.sort((a, b) => String(a.due_date || '').localeCompare(String(b.due_date || '')));
+  }
   const patientIds = [...new Set(rows.map((r) => r.patient_id))];
   const { data: patients } = patientIds.length
     ? await supabase.from('profiles').select('id, full_name, mrn, date_of_birth').in('id', patientIds)
@@ -1114,6 +1207,7 @@ export async function listVaccineCards({ status = null, overdueOnly = false } = 
     ...r,
     patient: byId[r.patient_id] || null,
     days_late: r.status === 'overdue' ? daysLate(r.due_date, today) : 0,
+    newborn_flag: newbornOnly || ['BCG', 'OPV0', 'OPV-0', 'OPV_0'].includes(r.vaccine_code),
   }));
 }
 

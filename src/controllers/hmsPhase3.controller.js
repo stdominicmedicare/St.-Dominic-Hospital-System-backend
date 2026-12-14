@@ -29,7 +29,14 @@ export async function ancKpis(req, res) {
 
 export async function ancList(req, res) {
   try {
-    res.json(await mch.listPregnancies({ status: req.query.status || 'active', q: req.query.q || '' }));
+    res.json(
+      await mch.listPregnancies({
+        status: req.query.status || 'active',
+        q: req.query.q || '',
+        patientId: req.query.patient_id || null,
+        includeReferred: req.query.include_referred === '1',
+      })
+    );
   } catch (err) {
     handle(err, res);
   }
@@ -77,6 +84,16 @@ export async function ancReferMaternity(req, res) {
   }
 }
 
+export async function ancDefaulterCall(req, res) {
+  try {
+    res.json(
+      await mch.recordAncDefaulterCall(req.params.pregnancyId, req.body || {}, actorFrom(req), req)
+    );
+  } catch (err) {
+    handle(err, res);
+  }
+}
+
 // ---------- Maternity ----------
 export async function maternityKpis(req, res) {
   try {
@@ -88,7 +105,23 @@ export async function maternityKpis(req, res) {
 
 export async function maternityBoard(req, res) {
   try {
-    res.json(await mch.listLabourBoard());
+    const board = await mch.listLabourBoard();
+    // REQ-7: field-level HIV gate (same flag as PortalGuard / HivPortal)
+    const canHiv = Boolean(req.profile?.can_access_hiv) || req.role === 'Administrator';
+    if (canHiv) return res.json(board);
+    res.json(
+      (board || []).map((row) => {
+        if (!row?.pregnancy) return row;
+        return {
+          ...row,
+          pregnancy: {
+            ...row.pregnancy,
+            hiv_status: null,
+            hiv_restricted: true,
+          },
+        };
+      })
+    );
   } catch (err) {
     handle(err, res);
   }
@@ -195,6 +228,7 @@ export async function immCards(req, res) {
       await mch.listVaccineCards({
         status: req.query.status || null,
         overdueOnly: req.query.overdue === '1',
+        newbornOnly: req.query.newborn === '1',
       })
     );
   } catch (err) {

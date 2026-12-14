@@ -559,13 +559,31 @@ export async function appointmentsPatch(req, res) {
       });
       return res.json(appt);
     }
+    // REQ-21: call-outcome only (no status change)
+    if (body.call_outcome && !body.hms_status && !body.status) {
+      const { recordAppointmentCallOutcome } = await import('../services/appointmentService.js');
+      const appt = await recordAppointmentCallOutcome({
+        id: req.params.id,
+        callOutcome: body.call_outcome,
+        notes: body.call_outcome_notes || body.notes || null,
+        actor: actorFrom(req),
+        req,
+      });
+      return res.json(appt);
+    }
     if (!body.hms_status && !body.status) {
-      return res.status(400).json({ error: 'hms_status or reschedule required' });
+      return res.status(400).json({ error: 'hms_status, call_outcome, or reschedule required' });
     }
     const hmsStatus = body.hms_status || body.status;
     const patch = {};
     for (const k of ['reason', 'reminder_phone', 'reminder_sms', 'notes', 'clinic']) {
       if (body[k] !== undefined) patch[k] = body[k];
+    }
+    if (body.call_outcome !== undefined) {
+      const { normalizeCallOutcome } = await import('../services/defaulterRules.js');
+      patch.call_outcome = normalizeCallOutcome(body.call_outcome);
+      patch.call_outcome_at = new Date().toISOString();
+      if (body.call_outcome_notes !== undefined) patch.call_outcome_notes = body.call_outcome_notes;
     }
     const appt = await updateAppointmentStatus({
       id: req.params.id,

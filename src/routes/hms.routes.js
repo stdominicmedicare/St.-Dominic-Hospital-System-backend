@@ -349,6 +349,11 @@ router.post('/anc/pregnancies', requirePortal('anc', { minLevel: 'edit' }), p3.a
 router.get('/anc/pregnancies/:pregnancyId/visits', requirePortal('anc'), p3.ancVisits);
 router.post('/anc/visits', requirePortal('anc', { minLevel: 'edit' }), p3.ancSaveVisit);
 router.post('/anc/pregnancies/:pregnancyId/refer-maternity', requirePortal('anc', { minLevel: 'edit' }), p3.ancReferMaternity);
+router.post(
+  '/anc/pregnancies/:pregnancyId/defaulter-call',
+  requirePortal('anc', { minLevel: 'edit' }),
+  p3.ancDefaulterCall
+);
 
 // --- Maternity (06) — write requires edit (Accounts/Lab/Pharmacy blocked by matrix) ---
 router.get('/maternity/kpis', requirePortal('maternity'), p3.maternityKpis);
