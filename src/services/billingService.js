@@ -87,6 +87,17 @@ export async function getOrCreateOpenInvoice({
     return existing;
   }
 
+  // REQ-15: copy insurance from patient master so claims are not forced to "none"
+  const { data: patient } = await supabase
+    .from('profiles')
+    .select('insurance_scheme, insurance_member_no')
+    .eq('id', patientId)
+    .maybeSingle();
+
+  const scheme = patient?.insurance_scheme || null;
+  const memberNo = patient?.insurance_member_no || null;
+  const insured = scheme && scheme !== 'none';
+
   const invoice_no = await nextDocumentNo('invoice');
   const { data, error } = await supabase
     .from('invoices')
@@ -95,12 +106,19 @@ export async function getOrCreateOpenInvoice({
       patient_id: patientId,
       opd_visit_id: opdVisitId || null,
       status: 'open',
+      insurance_scheme: scheme,
+      insurance_member_no: memberNo,
       source_modules: sourceModule ? [sourceModule] : [],
       created_by: createdBy || null,
     })
     .select('*')
     .single();
   if (error) throw error;
+
+  // Flag insured invoices toward claim flow without locking payment
+  if (insured && data) {
+    data._insured_hint = true;
+  }
   return data;
 }
 

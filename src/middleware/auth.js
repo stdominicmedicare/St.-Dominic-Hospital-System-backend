@@ -13,29 +13,33 @@ import { getAalFromToken } from '../utils/jwtClaims.js';
 const supabaseUrl = process.env.SUPABASE_URL;
 const supabaseAnonKey = process.env.SUPABASE_ANON_KEY;
 
-function isPasswordExemptPath(req) {
+const MFA_PATH_SUFFIXES = [
+  '/auth/mfa/status',
+  '/auth/mfa/enroll',
+  '/auth/mfa/challenge',
+  '/auth/mfa/verify',
+  '/auth/mfa/factors',
+];
+
+function pathMatches(req, suffixes) {
   const path = `${req.baseUrl || ''}${req.path || ''}`;
+  return suffixes.some((s) => path === `/api${s}` || path.endsWith(s));
+}
+
+function isPasswordExemptPath(req) {
   return (
-    path === '/api/auth/me' ||
-    path === '/api/auth/change-password' ||
-    path === '/api/auth/logout' ||
-    path === '/api/auth/login-success' ||
-    path === '/api/auth/mfa/status' ||
-    path === '/api/auth/mfa/challenge' ||
-    path.endsWith('/auth/me') ||
-    path.endsWith('/auth/change-password') ||
-    path.endsWith('/auth/logout') ||
-    path.endsWith('/auth/login-success') ||
-    path.endsWith('/auth/mfa/status') ||
-    path.endsWith('/auth/mfa/challenge')
+    pathMatches(req, [
+      '/auth/me',
+      '/auth/change-password',
+      '/auth/logout',
+      '/auth/login-success',
+      ...MFA_PATH_SUFFIXES,
+    ])
   );
 }
 
 function isMfaExemptPath(req) {
-  return isPasswordExemptPath(req) || (() => {
-    const path = `${req.baseUrl || ''}${req.path || ''}`;
-    return path.endsWith('/auth/login-success');
-  })();
+  return isPasswordExemptPath(req);
 }
 
 export async function authMiddleware(req, res, next) {
@@ -131,15 +135,19 @@ export async function authMiddleware(req, res, next) {
   const aal = getAalFromToken(token);
   const isAdmin = profile?.role === 'Admin';
   const mfaRequired = isAdmin || Boolean(profile?.mfa_required);
-  const mfaOk = !mfaRequired || aal === 'aal2';
   const enforceMfa = process.env.ENABLE_MFA_ENFORCEMENT === 'true';
+  const supabaseMfaOn = process.env.ENABLE_SUPABASE_MFA === 'true';
+  // Soft prompt when TOTP is enabled; hard block only when enforcement is on.
+  // When MFA env is off (default), mfa_ok stays true so existing Admin flows/tests work.
+  const mfaOk =
+    !mfaRequired || aal === 'aal2' || (!enforceMfa && !supabaseMfaOn);
 
-  if (enforceMfa && mfaRequired && !mfaOk && !isMfaExemptPath(req)) {
+  if (enforceMfa && mfaRequired && aal !== 'aal2' && !isMfaExemptPath(req)) {
     return res.status(403).json({
       error: '2-step verification required for this account.',
       code: 'MFA_REQUIRED',
       aal,
-      // TODO: SMS/TOTP provider — use POST /api/auth/mfa/challenge when configured
+      mfa_required: true,
     });
   }
 

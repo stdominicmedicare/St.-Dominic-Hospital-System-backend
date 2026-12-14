@@ -336,7 +336,16 @@ export async function createPrescription(req, res) {
 export async function createEmergencyRequest(req, res) {
   try {
     const doctorId = req.user.id;
-    const { type, patient_id, from_address, to_address, priority } = req.body || {};
+    const {
+      type,
+      patient_id,
+      from_address,
+      to_address,
+      priority,
+      pickup_landmark,
+      contact_phone,
+      patient_condition,
+    } = req.body || {};
     if (!['icu', 'ambulance'].includes(type)) {
       return res.status(400).json({ error: 'type must be icu or ambulance' });
     }
@@ -357,19 +366,32 @@ export async function createEmergencyRequest(req, res) {
       .single();
     if (!patient) return res.status(404).json({ error: 'Patient not found' });
 
+    // REQ-125: tell requester at once when no unit is free
+    const { count: freeCount } = await supabase
+      .from('ambulances')
+      .select('id', { count: 'exact', head: true })
+      .in('status', ['Available', 'available']);
+    const noneFree = !freeCount;
+
     const pr = ['High', 'Medium', 'Low'].includes(priority) ? priority : 'High';
-    const { data, error } = await supabase
-      .from('ambulance_requests')
-      .insert({
-        patient_id,
-        from_address: String(from_address).trim(),
-        to_address: String(to_address).trim(),
-        priority: pr,
-        status: 'pending',
-        notes: `Requested by doctor ${doctorId}`,
-      })
-      .select()
-      .single();
+    const insertPayload = {
+      patient_id,
+      from_address: String(from_address).trim(),
+      to_address: String(to_address).trim(),
+      priority: pr,
+      status: 'pending',
+      notes: `Requested by doctor ${doctorId}`,
+      pickup_landmark: pickup_landmark ? String(pickup_landmark).trim() : null,
+      contact_phone: contact_phone ? String(contact_phone).trim() : null,
+      patient_condition: patient_condition ? String(patient_condition).trim() : null,
+    };
+    let { data, error } = await supabase.from('ambulance_requests').insert(insertPayload).select().single();
+    if (error && /pickup_landmark|contact_phone|patient_condition|column .* does not exist/i.test(error.message)) {
+      delete insertPayload.pickup_landmark;
+      delete insertPayload.contact_phone;
+      delete insertPayload.patient_condition;
+      ({ data, error } = await supabase.from('ambulance_requests').insert(insertPayload).select().single());
+    }
 
     if (error) {
       // notes column may not exist on older schemas — retry without it
@@ -435,7 +457,11 @@ export async function createEmergencyRequest(req, res) {
       req,
       module: 'ambulance',
     });
-    res.status(201).json(data);
+    res.status(201).json({
+      ...data,
+      none_free: noneFree,
+      none_free_message: noneFree ? 'No ambulance is free right now' : null,
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

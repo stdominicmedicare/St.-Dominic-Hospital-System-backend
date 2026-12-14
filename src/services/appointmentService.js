@@ -5,6 +5,7 @@
 import { supabase } from '../config/supabase.js';
 import { createEncounter, updateEncounterStatus } from './encounterService.js';
 import { writeAuditLog } from './auditService.js';
+import { appointmentReminderBody, sendSms, smsConfig } from './smsService.js';
 
 export const CLINICS = ['opd', 'anc', 'pnc', 'immunization', 'fp', 'hiv'];
 export const HMS_STATUSES = ['booked', 'reminded', 'arrived', 'seen', 'missed'];
@@ -51,6 +52,70 @@ export async function assertSlotFree({ doctorId, slotStart, excludeId = null }) 
 /**
  * @param {object} input
  */
+/**
+ * REQ-25: block premature immunization clinic bookings vs schedule age_days.
+ * Parses vaccine from reason like "Penta2" / "Penta dose 2" / "OPV 2", or explicit fields.
+ */
+async function assertImmunizationAgeAppropriate({
+  patientId,
+  reason = null,
+  vaccineCode = null,
+  doseNo = null,
+  allowEarly = false,
+}) {
+  let code = vaccineCode ? String(vaccineCode).trim() : null;
+  let dose = doseNo != null ? Number(doseNo) : null;
+
+  if ((!code || !dose) && reason) {
+    const r = String(reason);
+    const doseMatch = r.match(/dose\s*(\d+)/i) || r.match(/(?:^|[^\d])(\d+)\s*$/);
+    if (dose == null && doseMatch) dose = Number(doseMatch[1]);
+    const codeMatch = r.match(/\b(BCG|OPV|Penta|PCV|IPV|MR|YF|VitA|Td|HPV|Rota|HepB|Measles)\b/i);
+    if (!code && codeMatch) code = codeMatch[1];
+    // Compact forms e.g. Penta2 / OPV2
+    const compact = r.match(/\b(BCG|OPV|Penta|PCV|IPV|MR|YF|Td|HPV|Rota|HepB)[_\s-]?(\d+)\b/i);
+    if (compact) {
+      code = code || compact[1];
+      dose = dose || Number(compact[2]);
+    }
+  }
+
+  if (!code) return { checked: false };
+
+  const { data: patient } = await supabase
+    .from('profiles')
+    .select('id, date_of_birth, full_name')
+    .eq('id', patientId)
+    .maybeSingle();
+  if (!patient?.date_of_birth) return { checked: false, reason: 'no_dob' };
+
+  let scheduleQ = supabase
+    .from('immunization_schedule')
+    .select('id, vaccine_code, vaccine_name, dose_no, age_days')
+    .ilike('vaccine_code', code);
+  if (dose != null && Number.isFinite(dose)) scheduleQ = scheduleQ.eq('dose_no', dose);
+  const { data: schedules } = await scheduleQ.order('dose_no', { ascending: true }).limit(1);
+  const schedule = schedules?.[0];
+  if (!schedule) return { checked: false, reason: 'no_schedule' };
+
+  const dob = new Date(`${String(patient.date_of_birth).slice(0, 10)}T00:00:00.000Z`);
+  const today = new Date();
+  const ageDays = Math.floor((Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()) - dob.getTime()) / 86400000);
+  const dueDays = Number(schedule.age_days) || 0;
+
+  if (ageDays + 1 < dueDays) {
+    const msg = `${schedule.vaccine_code} dose ${schedule.dose_no} is due at ${dueDays} days of age; patient is ${ageDays} days old`;
+    if (!allowEarly) {
+      const err = new Error(msg);
+      err.code = 'IMM_TOO_EARLY';
+      err.meta = { ageDays, dueDays, vaccine_code: schedule.vaccine_code, dose_no: schedule.dose_no };
+      throw err;
+    }
+    return { checked: true, warned: true, message: msg, ageDays, dueDays, schedule };
+  }
+  return { checked: true, warned: false, ageDays, dueDays, schedule };
+}
+
 export async function bookAppointment({
   patientId,
   clinic = 'opd',
@@ -65,11 +130,25 @@ export async function bookAppointment({
   sourceModule = null,
   actor = {},
   req = null,
+  vaccineCode = null,
+  doseNo = null,
+  allowEarly = false,
 }) {
   if (!patientId) throw new Error('patientId is required');
   if (!CLINICS.includes(clinic)) throw new Error(`Invalid clinic: ${clinic}`);
   const when = slotStart || scheduledAt;
   if (!when) throw new Error('scheduledAt / slotStart is required');
+
+  let immunizationGuard = null;
+  if (clinic === 'immunization') {
+    immunizationGuard = await assertImmunizationAgeAppropriate({
+      patientId,
+      reason,
+      vaccineCode,
+      doseNo,
+      allowEarly,
+    });
+  }
 
   const slot = new Date(when).toISOString();
   await assertSlotFree({ doctorId, slotStart: slot });
@@ -131,9 +210,13 @@ export async function bookAppointment({
     patientId,
     module: 'appointments',
     after: data,
+    metadata: immunizationGuard?.warned ? { immunization_early_override: true, ...immunizationGuard } : undefined,
     req,
   });
 
+  if (immunizationGuard?.warned) {
+    data.immunization_warning = immunizationGuard.message;
+  }
   return data;
 }
 
@@ -305,6 +388,129 @@ export async function listAppointments({
     return fallback.data || [];
   }
   return data || [];
+}
+
+/**
+ * Send day-before (or date=) SMS reminders for appointments with reminder_sms.
+ * HTML 2.2 — does not send on book; bulk / cron only.
+ */
+export async function sendAppointmentReminders({
+  date = null,
+  actor = {},
+  req = null,
+} = {}) {
+  const cfg = smsConfig();
+  const target =
+    date ||
+    (() => {
+      const d = new Date();
+      d.setUTCDate(d.getUTCDate() + 1);
+      return d.toISOString().slice(0, 10);
+    })();
+
+  const rows = await listAppointments({ date: target, limit: 500 });
+  const candidates = (rows || []).filter(
+    (r) =>
+      r.reminder_sms &&
+      ['booked', 'reminded'].includes(r.hms_status || r.status) &&
+      (r.reminder_phone || r.patient?.phone)
+  );
+
+  const results = {
+    date: target,
+    provider: cfg.provider,
+    sms_enabled: cfg.enabled,
+    sent: 0,
+    skipped: 0,
+    failed: 0,
+    items: [],
+  };
+
+  for (const row of candidates) {
+    const phone = row.reminder_phone || row.patient?.phone;
+    // Prefer sms_consent when we can load it; if join lacks it, allow send when reminder_sms set.
+    let consentOk = true;
+    if (row.patient_id) {
+      const { data: pat } = await supabase
+        .from('profiles')
+        .select('id, sms_consent, full_name, phone')
+        .eq('id', row.patient_id)
+        .maybeSingle();
+      if (pat && pat.sms_consent === false) {
+        consentOk = false;
+      }
+      if (!row.patient && pat) {
+        row.patient = pat;
+      }
+    }
+    if (!consentOk) {
+      results.skipped += 1;
+      results.items.push({ id: row.id, status: 'skipped', reason: 'sms_consent=false' });
+      continue;
+    }
+
+    const body = appointmentReminderBody({
+      clinic: row.clinic,
+      scheduledAt: row.scheduled_at || row.slot_start,
+      patientName: row.patient?.full_name,
+    });
+    const send = await sendSms({
+      to: phone,
+      body,
+      meta: { appointment_id: row.id, reference: String(row.id).replace(/-/g, '').slice(0, 32) },
+    });
+
+    if (!send.ok) {
+      if (send.skipped) {
+        results.skipped += 1;
+        results.items.push({ id: row.id, status: 'skipped', reason: send.error });
+      } else {
+        results.failed += 1;
+        results.items.push({ id: row.id, status: 'failed', reason: send.error });
+      }
+      continue;
+    }
+
+    if (row.hms_status !== 'reminded') {
+      await updateAppointmentStatus({
+        id: row.id,
+        hmsStatus: 'reminded',
+        actor,
+        req,
+      });
+    } else {
+      await supabase
+        .from('appointments')
+        .update({ reminded_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+        .eq('id', row.id);
+    }
+
+    results.sent += 1;
+    results.items.push({
+      id: row.id,
+      status: 'sent',
+      mocked: Boolean(send.mocked),
+      providerMessageId: send.providerMessageId,
+      to: send.to,
+    });
+  }
+
+  await writeAuditLog({
+    ...actorMeta(actor),
+    action: 'export',
+    resourceType: 'appointment_sms_reminders',
+    module: 'appointments',
+    metadata: {
+      date: target,
+      sent: results.sent,
+      skipped: results.skipped,
+      failed: results.failed,
+      provider: cfg.provider,
+    },
+    req,
+  }).catch(() => {});
+
+  return results;
 }
 
 /**

@@ -223,6 +223,10 @@ router.get('/patients/:id', requirePortal('patients'), p1.patientsGet);
 router.patch('/patients/:id', requirePortal('patients', { minLevel: 'edit' }), p1.patientsUpdate);
 router.post('/patients/:id/deactivate', requirePortal('patients', { minLevel: 'full' }), p1.patientsDeactivate);
 router.get('/patients/:id/timeline', requirePortal('patients'), p1.patientsTimeline);
+router.get('/patients/:id/linked-family', requirePortal('patients'), p1.patientsLinkedFamily);
+
+// REQ-134: shared ICU bed availability (read-only) for transfer screens
+router.get('/icu-bed-summary', p1.icuBedSummary);
 
 // --- OPD queue + workflow (01); handoffs remain below ---
 router.get('/opd/queue', requirePortal('opd'), p1.opdQueue);
@@ -251,6 +255,11 @@ router.get('/appointments', requirePortal('appointments'), p1.appointmentsList);
 router.get('/appointments/kpis', requirePortal('appointments'), p1.appointmentsKpis);
 router.post('/appointments', requirePortal('appointments', { minLevel: 'edit' }), p1.appointmentsBook);
 router.patch('/appointments/:id', requirePortal('appointments', { minLevel: 'edit' }), p1.appointmentsPatch);
+router.post(
+  '/appointments/send-reminders',
+  requirePortal('appointments', { minLevel: 'edit' }),
+  p1.appointmentsSendReminders
+);
 router.post('/appointments/mark-missed', requirePortal('appointments', { minLevel: 'edit' }), p1.appointmentsMarkMissed);
 
 // ===========================================================================

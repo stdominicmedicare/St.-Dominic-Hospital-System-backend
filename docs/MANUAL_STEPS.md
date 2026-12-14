@@ -1,89 +1,104 @@
-# Manual steps required (Phase 7 follow-up features)
+# Manual steps — Admin 2FA (TOTP) + MessageBird SMS + prior ops
 
-Code for the requested gaps is in the repo. Complete these host/Supabase steps so they work in your environment.
+Code for these features is in the repo. Complete the host/Supabase/MessageBird steps below so they work in your environment.
 
 ---
 
-## 1. Apply patient-photos storage migration (photo upload)
+## A. Admin 2FA — Supabase TOTP
+
+1. Open [Supabase Dashboard](https://supabase.com/dashboard) → your project → **Authentication** → **Multi-Factor / MFA** (or Providers).
+2. Enable **TOTP** (authenticator app).
+3. In `backend/.env` set:
+   ```bash
+   ENABLE_SUPABASE_MFA=true
+   # Keep enforcement off until Admin has enrolled successfully:
+   ENABLE_MFA_ENFORCEMENT=false
+   ```
+4. Restart the API (`cd backend && npm start`).
+5. Log in as **Administrator** → you should be redirected to `/mfa`.
+6. Scan the QR code with Google Authenticator / Authy / etc., enter the 6-digit code → continue into HMS.
+7. Sign out and sign in again → challenge page only (no QR) → enter code.
+8. When that works, set:
+   ```bash
+   ENABLE_MFA_ENFORCEMENT=true
+   ```
+   Restart API. Unverified Admin sessions (`aal1`) receive `403` with `code: MFA_REQUIRED` on HMS APIs.
+
+**Verify**
+
+| Check | Expected |
+|-------|----------|
+| `GET /api/auth/mfa/status` (Admin token) | `provider_configured: true`, `provider: supabase_totp` |
+| Security portal | Shows Supabase TOTP label (not “provider TODO”) |
+| Admin without TOTP while enforcement on | Blocked from `/hms/*` APIs |
+
+---
+
+## B. Appointment SMS — Brevo
+
+1. Create a [Brevo](https://app.brevo.com/) account (free tier).
+2. **SMTP & API** → **API keys** → create a key; copy it.
+3. **Transactional → SMS** (or **Campaigns → SMS**): add a **Sender ID** (letters/digits, max 11 chars, e.g. `StDominic`). Some countries require sender registration before live delivery.
+4. In `backend/.env`:
+   ```bash
+   SMS_PROVIDER=brevo
+   SMS_ENABLED=true
+   BREVO_API_KEY=your_brevo_api_key
+   BREVO_SMS_SENDER=StDominic
+   ```
+   For automated tests / local without credit, use `SMS_PROVIDER=mock` instead (logs SMS to the API console).
+5. Restart the API.
+6. Book an appointment for **tomorrow** with **Send SMS reminder the day before** checked and a phone number (include country, e.g. `03XXXXXXXXX` or `+92…`).
+7. On Appointments → **Send SMS reminders** (or `cd backend && npm run sms:reminders`).
+8. Confirm in Brevo **Transactional SMS** logs; appointment `hms_status` becomes **reminded**.
+
+**Crontab example** (07:00 daily, tomorrow’s list):
+
+```cron
+0 7 * * * cd /path/to/Memon/backend && /usr/bin/node scripts/send-appointment-reminders.js >> /var/log/hms-sms.log 2>&1
+```
+
+---
+
+## C. Prior Phase 7 ops (still useful)
+
+### Patient photos storage
 
 **File:** `backend/supabase/migrations/20261106_phase7_patient_photos.sql`
 
-1. Open [Supabase SQL Editor](https://supabase.com/dashboard) for project `vijdigprkjoytmfnaahp`.
-2. Paste and run the migration SQL (creates public bucket `patient-photos` + RLS policies).
-3. Confirm under **Storage** that bucket `patient-photos` exists and is **Public**.
+1. Run in Supabase SQL Editor.
+2. Confirm Storage bucket `patient-photos` exists and is Public.
 
-Without this, **Upload photo** on `/hms/patients` will fail with a storage/policy error.
-
----
-
-## 2. Restart API + frontend (pick up Admin matrix + OPD arrive + partograph)
+### Restart API + frontend
 
 ```bash
-# Backend (stop old process on :5000 first if needed)
 cd backend && npm start
-
-# Frontend
 cd frontend && npm run dev -- --host 127.0.0.1 --port 5173
 ```
 
-Re-login as Admin so `/api/hms/me` refreshes portal levels (`full` on clinical portals).
-
----
-
-## 3. Schedule end-of-day “mark missed” (optional cron)
-
-UI button already works: Appointments → **Mark missed / Run EOD**.
-
-For automatic nightly runs on the server:
+### EOD mark-missed cron (optional)
 
 ```bash
-cd /path/to/Memon/backend
-npm run eod:mark-missed
-# or: node scripts/eod-mark-missed.js
-# optional date: node scripts/eod-mark-missed.js 2026-11-06
+cd backend && npm run eod:mark-missed
+# crontab: 5 0 * * * cd /path/to/backend && node scripts/eod-mark-missed.js
 ```
 
-**Crontab example** (00:05 every day):
+### Clinical role split (if not applied)
 
-```cron
-5 0 * * * cd /path/to/Memon/backend && /usr/bin/node scripts/eod-mark-missed.js >> /var/log/hms-eod.log 2>&1
-```
+**File:** `backend/supabase/migrations/20261107_clinical_role_split.sql`
 
-Ensure the host has `backend/.env` with Supabase service credentials.
+1. Run Statement 1 alone: `ALTER TYPE ... ADD VALUE 'Clerk'`
+2. Then Statement 2: migrate Receptionist/RecordsOfficer → Clerk
 
 ---
 
-## 4. Playwright Chromium (UI e2e) — network blocked on this machine
+## Env summary (new)
 
-Download timed out from `cdn.playwright.dev` here. On a machine with better network:
-
-```bash
-cd frontend
-npx playwright install chromium
-# optional system deps on Linux:
-# npx playwright install-deps chromium
-npm run test:phase7
-```
-
-API smoke does **not** need the browser (`npm run test:phase7` still runs request tests if browsers missing for UI-only cases).
-
----
-
-## 5. Quick verification checklist (after 1–2)
-
-| Feature | How to verify |
-|---------|----------------|
-| Admin clinical write | Login Admin → `/hms/opd` → Check in works (no 403) |
-| Auto Arrived | Book OPD appt for today → Check in same patient → appt status **arrived** |
-| EOD missed | Appointments → Run EOD → booked rows become missed |
-| Print / QR | Patients → open record → **Print card / QR** (allow pop-ups) |
-| Photo | After migration → Upload photo on patient record |
-| Home ↔ Reports | `/hms` footer shows aligned OPD/lab/invoices/labour counts |
-| Partograph alerts | Maternity → add entry with FHR 90 or slow cervix progress → red alert |
-
----
-
-## Not required for these features
-
-- No new env vars beyond existing `SUPABASE_*` / `VITE_*`.
-- SMS, MFA, HTTPS-only, off-site backups remain separate ops work (not in this batch).
+| Variable | Purpose |
+|----------|---------|
+| `ENABLE_SUPABASE_MFA` | Soft MFA UX + status “configured” |
+| `ENABLE_MFA_ENFORCEMENT` | Hard `aal2` gate on HMS APIs |
+| `SMS_PROVIDER` | `mock` or `brevo` |
+| `SMS_ENABLED` | Master switch (`false` skips sends) |
+| `BREVO_API_KEY` | Brevo SMTP & API key |
+| `BREVO_SMS_SENDER` | Alphanumeric sender (max 11 chars) |

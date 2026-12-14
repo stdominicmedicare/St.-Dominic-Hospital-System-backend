@@ -179,7 +179,7 @@ export async function approveRequest(req, res) {
   try {
     const userId = req.user.id;
     const { id } = req.params;
-    const { assigned_bed_id } = req.body;
+    const { assigned_bed_id, handover } = req.body;
 
     const { data: reqRow, error: fetchErr } = await supabase
       .from('icu_admission_requests')
@@ -205,6 +205,7 @@ export async function approveRequest(req, res) {
       .single();
     if (updateErr) return res.status(500).json({ error: updateErr.message });
 
+    let admissionRecordId = null;
     if (assigned_bed_id) {
       const { error: bedErr } = await supabase
         .from('icu_beds')
@@ -228,6 +229,7 @@ export async function approveRequest(req, res) {
         .select()
         .single();
       if (recErr) return res.status(500).json({ error: recErr.message });
+      admissionRecordId = admissionRecord?.id || null;
 
       await supabase
         .from('icu_beds')
@@ -244,6 +246,14 @@ export async function approveRequest(req, res) {
         sourceId: admissionRecord?.id,
       });
     }
+
+    await persistHandoverCheck({
+      handover,
+      eventType: 'admit',
+      admissionRecordId,
+      patientId: reqRow.patient_id,
+      actor: { id: req.user?.id, role: req.role },
+    });
 
     await writeAuditLog({
       actorId: req.user?.id,
@@ -532,11 +542,76 @@ export async function addMonitoringLog(req, res) {
   }
 }
 
+/** REQ-135: persist structured handover confirmation (actor + timestamp). */
+async function persistHandoverCheck({
+  handover,
+  eventType,
+  admissionRecordId = null,
+  patientId = null,
+  actor = {},
+}) {
+  if (!handover || typeof handover !== 'object') return null;
+  const checklist = handover.checklist || handover.checks || handover;
+  const payload = {
+    admission_record_id: admissionRecordId || handover.admission_record_id || null,
+    patient_id: patientId || handover.patient_id || null,
+    event_type: eventType || handover.event_type || 'admit',
+    checklist,
+    confirmed_by: actor.id || null,
+    confirmed_by_role: actor.role || null,
+    confirmed_at: handover.confirmed_at || new Date().toISOString(),
+    notes: handover.notes || null,
+  };
+  const { data, error } = await supabase.from('icu_handover_checks').insert(payload).select('*').single();
+  if (error) {
+    // Table may not exist until migration applied — log and continue
+    console.warn('[icu] handover persist skipped:', error.message);
+    return null;
+  }
+  return data;
+}
+
+/** Explicit handover endpoint used by IcuHandoverModal. */
+export async function recordHandover(req, res) {
+  try {
+    const body = req.body || {};
+    const saved = await persistHandoverCheck({
+      handover: body,
+      eventType: body.event_type,
+      admissionRecordId: body.admission_record_id,
+      patientId: body.patient_id,
+      actor: { id: req.user?.id, role: req.role },
+    });
+    if (!saved) {
+      return res.status(202).json({
+        ok: true,
+        persisted: false,
+        message: 'Handover accepted; DB table may need migration 20261214_phase1_remediations.sql',
+      });
+    }
+    await writeAuditLog({
+      actorId: req.user?.id,
+      actorEmail: req.user?.email,
+      actorRole: req.role,
+      action: 'create',
+      resourceType: 'icu_handover_check',
+      resourceId: saved.id,
+      patientId: saved.patient_id,
+      after: saved,
+      req,
+      module: 'icu',
+    });
+    res.status(201).json(saved);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
 /** Discharge patient: set discharge_time on admission record, free the bed. */
 export async function dischargePatient(req, res) {
   try {
     const { id } = req.params;
-    const { discharge_reason, final_status } = req.body;
+    const { discharge_reason, final_status, handover } = req.body;
 
     const { data: record, error: fetchErr } = await supabase
       .from('icu_admission_records')
@@ -567,6 +642,14 @@ export async function dischargePatient(req, res) {
         updated_at: now,
       })
       .eq('id', record.bed_id);
+
+    await persistHandoverCheck({
+      handover,
+      eventType: 'discharge',
+      admissionRecordId: id,
+      patientId: record.patient_id,
+      actor: { id: req.user?.id, role: req.role },
+    });
 
     await safeCreateEncounter(createEncounter, {
       patientId: record.patient_id,
@@ -601,7 +684,7 @@ export async function dischargePatient(req, res) {
 export async function transferBed(req, res) {
   try {
     const { id } = req.params;
-    const { new_bed_id } = req.body;
+    const { new_bed_id, handover } = req.body;
     if (!new_bed_id) return res.status(400).json({ error: 'new_bed_id required' });
 
     const { data: record, error: fetchErr } = await supabase
@@ -621,6 +704,15 @@ export async function transferBed(req, res) {
     await supabase.from('icu_beds').update({ status: 'occupied', current_patient_id: record.patient_id, admission_id: id, updated_at: now }).eq('id', new_bed_id);
     const { error: updateRecErr } = await supabase.from('icu_admission_records').update({ bed_id: new_bed_id, updated_at: now }).eq('id', id);
     if (updateRecErr) return res.status(500).json({ error: updateRecErr.message });
+
+    await persistHandoverCheck({
+      handover,
+      eventType: 'transfer',
+      admissionRecordId: id,
+      patientId: record.patient_id,
+      actor: { id: req.user?.id, role: req.role },
+    });
+
     await writeAuditLog({
       actorId: req.user?.id,
       actorEmail: req.user?.email,

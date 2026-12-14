@@ -473,7 +473,16 @@ const PATIENT_SELECT_LEGACY =
   'id, email, full_name, phone, mrn, date_of_birth, role, is_active, merged_into_id, data_consent, data_consent_at, data_consent_method, created_at, updated_at';
 
 export async function listPatientsForHms({ q = '', limit = 50, includeInactive = false } = {}) {
-  const run = async (selectCols) => {
+  const trimmed = String(q || '').trim();
+  const looksLikeId =
+    trimmed &&
+    (/^PT[-_]?\d+/i.test(trimmed) ||
+      /^\d{6,}$/.test(trimmed) ||
+      /^[\d+\-\s()]{7,}$/.test(trimmed) ||
+      /^NHIS/i.test(trimmed) ||
+      /^[A-Z0-9]{6,}$/i.test(trimmed));
+
+  const run = async (selectCols, { prioritizeIdentifiers = false } = {}) => {
     let query = supabase
       .from('profiles')
       .select(selectCols)
@@ -483,13 +492,23 @@ export async function listPatientsForHms({ q = '', limit = 50, includeInactive =
       .limit(Math.min(limit, 200));
 
     if (!includeInactive) query = query.eq('is_active', true);
-    if (q) {
-      const pattern = `%${q}%`;
-      const orClause =
-        selectCols === PATIENT_SELECT
-          ? `full_name.ilike.${pattern},mrn.ilike.${pattern},phone.ilike.${pattern},national_id.ilike.${pattern}`
-          : `full_name.ilike.${pattern},mrn.ilike.${pattern},phone.ilike.${pattern}`;
-      query = query.or(orClause);
+    if (trimmed) {
+      const pattern = `%${trimmed}%`;
+      // REQ-95: include NHIS (insurance_member_no); prioritize identifier fields when query looks like ID/phone/NHIS
+      const useIdFirst = prioritizeIdentifiers === true || (prioritizeIdentifiers !== false && looksLikeId);
+      if (useIdFirst) {
+        const idClause =
+          selectCols === PATIENT_SELECT
+            ? `mrn.ilike.${pattern},phone.ilike.${pattern},insurance_member_no.ilike.${pattern},national_id.ilike.${pattern}`
+            : `mrn.ilike.${pattern},phone.ilike.${pattern}`;
+        query = query.or(idClause);
+      } else {
+        const orClause =
+          selectCols === PATIENT_SELECT
+            ? `full_name.ilike.${pattern},mrn.ilike.${pattern},phone.ilike.${pattern},national_id.ilike.${pattern},insurance_member_no.ilike.${pattern}`
+            : `full_name.ilike.${pattern},mrn.ilike.${pattern},phone.ilike.${pattern}`;
+        query = query.or(orClause);
+      }
     }
     return query;
   };
@@ -498,8 +517,100 @@ export async function listPatientsForHms({ q = '', limit = 50, includeInactive =
   if (error && /column .* does not exist/i.test(error.message)) {
     ({ data, error } = await run(PATIENT_SELECT_LEGACY));
   }
+  // If identifier-looking query returned nothing via name-inclusive path already handled;
+  // second pass: if looksLikeId and empty, try name too (already included when not prioritize)
+  if (!error && looksLikeId && !(data || []).length) {
+    ({ data, error } = await run(PATIENT_SELECT, { prioritizeIdentifiers: false }));
+    if (error && /column .* does not exist/i.test(error.message)) {
+      ({ data, error } = await run(PATIENT_SELECT_LEGACY, { prioritizeIdentifiers: false }));
+    }
+  }
   if (error) throw error;
-  return data || [];
+
+  const rows = data || [];
+  // Attach mother name when child linked via newborns
+  const ids = rows.map((r) => r.id);
+  if (!ids.length) return rows;
+
+  const { data: newbornLinks } = await supabase
+    .from('newborns')
+    .select('linked_patient_id, mother_patient_id')
+    .in('linked_patient_id', ids);
+  const motherIds = [...new Set((newbornLinks || []).map((n) => n.mother_patient_id).filter(Boolean))];
+  let motherProfiles = {};
+  if (motherIds.length) {
+    const { data: moms } = await supabase.from('profiles').select('id, full_name, mrn').in('id', motherIds);
+    motherProfiles = Object.fromEntries((moms || []).map((m) => [m.id, m]));
+  }
+  const motherByChild = {};
+  for (const n of newbornLinks || []) {
+    if (n.linked_patient_id && n.mother_patient_id && motherProfiles[n.mother_patient_id]) {
+      motherByChild[n.linked_patient_id] = motherProfiles[n.mother_patient_id];
+    }
+  }
+
+  return rows.map((r) => ({
+    ...r,
+    mother: motherByChild[r.id] || null,
+    mother_name: motherByChild[r.id]?.full_name || null,
+  }));
+}
+
+/** REQ-104: clinical mother–baby links queryable from patient record. */
+export async function listLinkedFamily(patientId) {
+  if (!patientId) throw new Error('patientId required');
+
+  const { data: asMother, error: motherErr } = await supabase
+    .from('newborns')
+    .select('id, sex, linked_patient_id, mother_patient_id, created_at')
+    .eq('mother_patient_id', patientId);
+  if (motherErr) throw motherErr;
+
+  const { data: asChild, error: childErr } = await supabase
+    .from('newborns')
+    .select('id, sex, linked_patient_id, mother_patient_id, created_at')
+    .eq('linked_patient_id', patientId);
+  if (childErr) throw childErr;
+
+  const childIds = [...new Set((asMother || []).map((n) => n.linked_patient_id).filter(Boolean))];
+  const motherIds = [...new Set((asChild || []).map((n) => n.mother_patient_id).filter(Boolean))];
+  const profileIds = [...new Set([...childIds, ...motherIds])];
+  let profileMap = {};
+  if (profileIds.length) {
+    const { data: profiles } = await supabase
+      .from('profiles')
+      .select('id, full_name, mrn, date_of_birth, sex, phone')
+      .in('id', profileIds);
+    profileMap = Object.fromEntries((profiles || []).map((p) => [p.id, p]));
+  }
+
+  const children = (asMother || [])
+    .map((n) => ({
+      newborn_id: n.id,
+      birth_date: n.created_at ? String(n.created_at).slice(0, 10) : null,
+      sex: n.sex || null,
+      patient: profileMap[n.linked_patient_id] || null,
+      patient_id: n.linked_patient_id,
+    }))
+    .filter((c) => c.patient_id);
+
+  const mothers = (asChild || [])
+    .map((n) => ({
+      newborn_id: n.id,
+      birth_date: n.created_at ? String(n.created_at).slice(0, 10) : null,
+      sex: n.sex || null,
+      patient: profileMap[n.mother_patient_id] || null,
+      patient_id: n.mother_patient_id,
+    }))
+    .filter((m) => m.patient_id);
+
+  return {
+    patient_id: patientId,
+    children,
+    mothers,
+    // TODO(Phase 6): patient-portal family accounts / parent login linking
+    portal_family_accounts: null,
+  };
 }
 
 export async function patientListKpis() {

@@ -20,6 +20,7 @@ import {
   requestAmbulanceTransfer,
   getHistory,
   createBloodRequest,
+  recordHandover,
 } from '../controllers/icu.controller.js';
 
 const router = Router();
@@ -39,6 +40,7 @@ router.get('/monitoring', getMonitoringLogs);
 router.post('/monitoring', addMonitoringLog);
 router.patch('/admission-records/:id/discharge', dischargePatient);
 router.patch('/admission-records/:id/transfer-bed', transferBed);
+router.post('/handover', recordHandover);
 router.post('/request-ambulance-transfer', requestAmbulanceTransfer);
 router.get('/history', getHistory);
 router.post('/blood-requests', createBloodRequest);

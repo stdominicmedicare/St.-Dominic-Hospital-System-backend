@@ -14,7 +14,8 @@
     "phase5:verify": "node scripts/phase5-verify.js",
     "phase6:verify": "node scripts/phase6-verify.js",
     "phase7:smoke": "node scripts/phase7-smoke.js",
-    "eod:mark-missed": "node scripts/eod-mark-missed.js"
+    "eod:mark-missed": "node scripts/eod-mark-missed.js",
+    "sms:reminders": "node scripts/send-appointment-reminders.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",

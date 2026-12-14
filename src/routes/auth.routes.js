@@ -1,7 +1,7 @@
 /**
  * Auth routes: profile, password change, login security hooks (Phase 5).
  * Public endpoints (no JWT): check-lock, failed-login.
- * Authenticated: me, change-password, login-success, logout, mfa stub.
+ * Authenticated: me, change-password, login-success, logout, MFA (TOTP).
  */
 import { Router } from 'express';
 import { authMiddleware } from '../middleware/auth.js';
@@ -15,6 +15,11 @@ import {
   MAX_FAILED_LOGINS,
   LOCKOUT_MINUTES,
 } from '../services/loginSecurityService.js';
+import {
+  createUserSupabase,
+  getBearerToken,
+  isSupabaseMfaEnabled,
+} from '../utils/userSupabase.js';
 
 const router = Router();
 
@@ -172,31 +177,174 @@ router.post('/logout', async (req, res) => {
   }
 });
 
-/**
- * POST /api/auth/mfa/challenge — stub until SMS/TOTP provider is configured.
- * TODO: integrate Twilio / Supabase MFA enroll + challenge.
- */
-router.post('/mfa/challenge', async (req, res) => {
-  const required = Boolean(req.profile?.mfa_required);
-  res.status(501).json({
-    error: '2-step verification provider not configured',
-    code: 'MFA_PROVIDER_TODO',
+function mfaNotConfigured(res, required) {
+  return res.status(503).json({
+    error: 'Supabase TOTP MFA is not enabled. Set ENABLE_SUPABASE_MFA=true after enabling MFA in the Supabase dashboard.',
+    code: 'MFA_NOT_CONFIGURED',
     mfa_required: required,
+  });
+}
+
+/** GET /api/auth/mfa/status */
+router.get('/mfa/status', async (req, res) => {
+  const required = Boolean(req.profile?.mfa_required);
+  const providerConfigured = isSupabaseMfaEnabled();
+  let factors = [];
+  if (providerConfigured) {
+    try {
+      const token = getBearerToken(req);
+      const userClient = createUserSupabase(token);
+      const listed = await userClient.auth.mfa.listFactors();
+      if (!listed.error) {
+        factors = [
+          ...(listed.data?.totp || []).map((f) => ({
+            id: f.id,
+            friendly_name: f.friendly_name,
+            factor_type: f.factor_type || 'totp',
+            status: f.status,
+          })),
+          ...(listed.data?.all || [])
+            .filter((f) => f.factor_type === 'totp' && !(listed.data?.totp || []).some((t) => t.id === f.id))
+            .map((f) => ({
+              id: f.id,
+              friendly_name: f.friendly_name,
+              factor_type: f.factor_type,
+              status: f.status,
+            })),
+        ];
+      }
+    } catch {
+      /* list optional */
+    }
+  }
+  const verified = factors.some((f) => f.status === 'verified');
+  res.json({
+    mfa_required: required,
+    mfa_ok: Boolean(req.profile?.mfa_ok),
     aal: req.aal || 'aal1',
-    todo: 'Wire Supabase Auth MFA (TOTP) or SMS provider. Administrator requires aal2 before full access when ENABLE_MFA_ENFORCEMENT=true.',
+    provider: 'supabase_totp',
+    provider_configured: providerConfigured,
+    enforcement: process.env.ENABLE_MFA_ENFORCEMENT === 'true',
+    factors,
+    enrolled: verified,
+    note: providerConfigured
+      ? 'Use authenticator app (TOTP). Set ENABLE_MFA_ENFORCEMENT=true after Admin enrolls.'
+      : 'Enable TOTP in Supabase Auth, then set ENABLE_SUPABASE_MFA=true.',
   });
 });
 
-router.get('/mfa/status', (req, res) => {
-  res.json({
-    mfa_required: Boolean(req.profile?.mfa_required),
-    mfa_ok: Boolean(req.profile?.mfa_ok),
-    aal: req.aal || 'aal1',
-    provider_configured: Boolean(process.env.SMS_PROVIDER || process.env.ENABLE_SUPABASE_MFA),
-    enforcement: process.env.ENABLE_MFA_ENFORCEMENT === 'true',
-    note:
-      'TODO: SMS/app provider. Flags and UI are wired; set ENABLE_MFA_ENFORCEMENT=true after provider is live.',
-  });
+/** GET /api/auth/mfa/factors — list TOTP factors for current user. */
+router.get('/mfa/factors', async (req, res) => {
+  if (!isSupabaseMfaEnabled()) return mfaNotConfigured(res, Boolean(req.profile?.mfa_required));
+  try {
+    const userClient = createUserSupabase(getBearerToken(req));
+    const { data, error } = await userClient.auth.mfa.listFactors();
+    if (error) return res.status(400).json({ error: error.message, code: 'MFA_LIST_FAILED' });
+    res.json({
+      totp: data?.totp || [],
+      all: data?.all || [],
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /api/auth/mfa/enroll — start TOTP enrollment.
+ * Body: { friendly_name? }
+ */
+router.post('/mfa/enroll', async (req, res) => {
+  if (!isSupabaseMfaEnabled()) return mfaNotConfigured(res, Boolean(req.profile?.mfa_required));
+  try {
+    const userClient = createUserSupabase(getBearerToken(req));
+    const { data, error } = await userClient.auth.mfa.enroll({
+      factorType: 'totp',
+      friendlyName: req.body?.friendly_name || 'Authenticator',
+    });
+    if (error) return res.status(400).json({ error: error.message, code: 'MFA_ENROLL_FAILED' });
+    res.json({
+      id: data?.id,
+      type: data?.type || 'totp',
+      totp: {
+        qr_code: data?.totp?.qr_code,
+        secret: data?.totp?.secret,
+        uri: data?.totp?.uri,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /api/auth/mfa/challenge — create challenge for a verified (or pending) factor.
+ * Body: { factor_id }
+ */
+router.post('/mfa/challenge', async (req, res) => {
+  if (!isSupabaseMfaEnabled()) return mfaNotConfigured(res, Boolean(req.profile?.mfa_required));
+  try {
+    let factorId = req.body?.factor_id;
+    const userClient = createUserSupabase(getBearerToken(req));
+    if (!factorId) {
+      const listed = await userClient.auth.mfa.listFactors();
+      if (listed.error) {
+        return res.status(400).json({ error: listed.error.message, code: 'MFA_LIST_FAILED' });
+      }
+      const totp = listed.data?.totp || [];
+      const pick = totp.find((f) => f.status === 'verified') || totp[0] || (listed.data?.all || []).find((f) => f.factor_type === 'totp');
+      factorId = pick?.id;
+    }
+    if (!factorId) {
+      return res.status(400).json({
+        error: 'No TOTP factor found. Enroll an authenticator first.',
+        code: 'MFA_NO_FACTOR',
+      });
+    }
+    const { data, error } = await userClient.auth.mfa.challenge({ factorId });
+    if (error) return res.status(400).json({ error: error.message, code: 'MFA_CHALLENGE_FAILED' });
+    res.json({
+      id: data?.id,
+      factor_id: factorId,
+      expires_at: data?.expires_at,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /api/auth/mfa/verify — verify enroll or login challenge.
+ * Body: { factor_id, challenge_id, code }
+ * Returns refreshed session tokens when Supabase upgrades AAL.
+ */
+router.post('/mfa/verify', async (req, res) => {
+  if (!isSupabaseMfaEnabled()) return mfaNotConfigured(res, Boolean(req.profile?.mfa_required));
+  try {
+    const { factor_id: factorId, challenge_id: challengeId, code } = req.body || {};
+    if (!factorId || !challengeId || !code) {
+      return res.status(400).json({
+        error: 'factor_id, challenge_id, and code are required',
+        code: 'MFA_VERIFY_INVALID',
+      });
+    }
+    const userClient = createUserSupabase(getBearerToken(req));
+    const { data, error } = await userClient.auth.mfa.verify({
+      factorId,
+      challengeId,
+      code: String(code).trim(),
+    });
+    if (error) return res.status(400).json({ error: error.message, code: 'MFA_VERIFY_FAILED' });
+    const session = data;
+    res.json({
+      ok: true,
+      access_token: session?.access_token || null,
+      refresh_token: session?.refresh_token || null,
+      expires_in: session?.expires_in || null,
+      aal: session?.access_token ? undefined : req.aal,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 export default router;

@@ -116,19 +116,71 @@ export async function getDashboard(req, res) {
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
 
-    const { data: pendingRequests } = await supabase
-      .from('ambulance_requests')
-      .select('id, patient_id, from_address, to_address, priority, status, requested_at, notes')
-      .eq('status', 'pending')
-      .order('requested_at', { ascending: false })
-      .limit(20);
+    const JOB_SELECT =
+      'id, patient_id, from_address, to_address, priority, status, requested_at, notes, pickup_landmark, contact_phone, patient_condition';
+    const JOB_SELECT_LEGACY = 'id, patient_id, from_address, to_address, priority, status, requested_at, notes';
 
-    const { data: assignedToMe } = await supabase
-      .from('ambulance_requests')
-      .select('id, patient_id, from_address, to_address, priority, status, requested_at, notes')
-      .eq('assigned_driver_id', driverId)
-      .in('status', ['assigned', 'en_route', 'arrived', 'patient_picked', 'arrived_at_hospital'])
-      .order('requested_at', { ascending: false });
+    let pendingRequests;
+    {
+      const first = await supabase
+        .from('ambulance_requests')
+        .select(JOB_SELECT)
+        .eq('status', 'pending')
+        .order('requested_at', { ascending: false })
+        .limit(40);
+      if (first.error && /column .* does not exist/i.test(first.error.message)) {
+        const retry = await supabase
+          .from('ambulance_requests')
+          .select(JOB_SELECT_LEGACY)
+          .eq('status', 'pending')
+          .order('requested_at', { ascending: false })
+          .limit(40);
+        pendingRequests = retry.data;
+      } else {
+        pendingRequests = first.data;
+      }
+    }
+
+    // REQ-125: order pending by urgency (High → Medium → Low), then oldest first
+    const priorityRank = { High: 0, high: 0, urgent: 0, STAT: 0, Medium: 1, medium: 1, Low: 2, low: 2 };
+    pendingRequests = (pendingRequests || []).slice().sort((a, b) => {
+      const pa = priorityRank[a.priority] ?? 9;
+      const pb = priorityRank[b.priority] ?? 9;
+      if (pa !== pb) return pa - pb;
+      return new Date(a.requested_at) - new Date(b.requested_at);
+    });
+
+    const freeRes = await supabase
+      .from('ambulances')
+      .select('id', { count: 'exact', head: true })
+      .or('status.eq.Available,status.eq.available');
+    const freeCount = freeRes.error ? null : freeRes.count;
+    // Prefer count; if count query fails, infer from assigned vehicle status
+    const noneFree =
+      freeCount == null
+        ? !['Available', 'available'].includes(String(ambulance?.status || ''))
+        : Number(freeCount) === 0;
+
+    let assignedToMe;
+    {
+      const first = await supabase
+        .from('ambulance_requests')
+        .select(JOB_SELECT)
+        .eq('assigned_driver_id', driverId)
+        .in('status', ['assigned', 'en_route', 'arrived', 'patient_picked', 'arrived_at_hospital', 'at_scene', 'transporting', 'at_hospital'])
+        .order('requested_at', { ascending: false });
+      if (first.error && /column .* does not exist/i.test(first.error.message)) {
+        const retry = await supabase
+          .from('ambulance_requests')
+          .select(JOB_SELECT_LEGACY)
+          .eq('assigned_driver_id', driverId)
+          .in('status', ['assigned', 'en_route', 'arrived', 'patient_picked', 'arrived_at_hospital'])
+          .order('requested_at', { ascending: false });
+        assignedToMe = retry.data;
+      } else {
+        assignedToMe = first.data;
+      }
+    }
 
     const { data: completedByMe } = await supabase
       .from('ambulance_requests')
@@ -172,7 +224,14 @@ export async function getDashboard(req, res) {
       ...(pendingRequests || []).filter(
         (p) => !(assignedToMe || []).some((a) => a.id === p.id)
       ).map((r) => ({ ...r, _source: 'pending', patient: patientMap[r.patient_id] || null })),
-    ].sort((a, b) => new Date(b.requested_at) - new Date(a.requested_at));
+    ].sort((a, b) => {
+      // Keep urgency ordering for pending; assigned first by recency within same priority
+      const pa = priorityRank[a.priority] ?? 9;
+      const pb = priorityRank[b.priority] ?? 9;
+      if (a._source !== b._source) return a._source === 'assigned' ? -1 : 1;
+      if (pa !== pb) return pa - pb;
+      return new Date(a.requested_at) - new Date(b.requested_at);
+    });
 
     const tripHistory = (completedByMe || []).map((r) => ({ ...r, patient: patientMap[r.patient_id] || null }));
 
@@ -183,7 +242,10 @@ export async function getDashboard(req, res) {
         avgResponseMins,
         distanceKm,
         status: ambulance?.status || 'Available',
+        none_free: noneFree,
       },
+      none_free: noneFree,
+      none_free_message: noneFree ? 'No ambulance is free right now' : null,
       tripRequests,
       tripHistory,
     });
@@ -191,6 +253,25 @@ export async function getDashboard(req, res) {
     res.status(500).json({ error: err.message });
   }
 }
+
+/** Map driver one-tap vocabulary (REQ-124) ↔ stored ambulance.status labels. */
+const DRIVER_STATUS_CANONICAL = {
+  available: 'Available',
+  'en route': 'en_route',
+  en_route: 'en_route',
+  'at scene': 'at_scene',
+  at_scene: 'at_scene',
+  transporting: 'transporting',
+  'at hospital': 'at_hospital',
+  at_hospital: 'at_hospital',
+  'off duty': 'Offline',
+  off_duty: 'Offline',
+  // legacy
+  Available: 'Available',
+  'On Duty': 'On Duty',
+  Maintenance: 'Offline',
+  Offline: 'Offline',
+};
 
 /** Update current driver's ambulance status and/or location. */
 export async function updateStatus(req, res) {
@@ -207,7 +288,17 @@ export async function updateStatus(req, res) {
     if (!ambulance) return res.status(404).json({ error: 'No ambulance assigned to you' });
 
     const updates = { updated_at: new Date().toISOString() };
-    if (['Available', 'On Duty', 'Maintenance', 'Offline'].includes(status)) updates.status = status;
+    if (status != null) {
+      const key = String(status).trim();
+      const mapped = DRIVER_STATUS_CANONICAL[key] || DRIVER_STATUS_CANONICAL[key.toLowerCase()];
+      if (!mapped) {
+        return res.status(400).json({
+          error:
+            'Invalid status. Use: available, en route, at scene, transporting, at hospital, off duty',
+        });
+      }
+      updates.status = mapped;
+    }
     if (current_location !== undefined) updates.current_location = String(current_location).trim() || null;
 
     const { data, error } = await supabase

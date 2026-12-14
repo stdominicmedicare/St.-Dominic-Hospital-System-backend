@@ -12,9 +12,11 @@ import {
   getHmsTimeline,
   patientListKpis,
   searchIcd10,
+  listLinkedFamily,
   PATIENT_SELECT,
   buildFullName,
 } from '../services/patientHmsService.js';
+import { getExistingModuleCounts } from '../services/existingModulesService.js';
 import {
   listOpdQueue,
   checkInPatient,
@@ -28,6 +30,7 @@ import {
   rescheduleAppointment,
   listAppointments,
   markMissedEndOfDay,
+  sendAppointmentReminders,
   CLINICS,
 } from '../services/appointmentService.js';
 import { getPendingCounts } from '../services/billingService.js';
@@ -245,6 +248,47 @@ export async function patientsTimeline(req, res) {
     res.json(pack);
   } catch (err) {
     res.status(404).json({ error: err.message });
+  }
+}
+
+/** REQ-104: mother–baby clinical links. */
+export async function patientsLinkedFamily(req, res) {
+  try {
+    const data = await listLinkedFamily(req.params.id);
+    res.json(data);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+/** REQ-134: read-only ICU bed free/occupied summary for OPD/Maternity/Ambulance. */
+export async function icuBedSummary(req, res) {
+  try {
+    const counts = await getExistingModuleCounts().catch(() => null);
+    if (counts && (counts.icu_total_beds != null || counts.icu_occupied_beds != null)) {
+      const total = Number(counts.icu_total_beds) || 0;
+      const occupied = Number(counts.icu_occupied_beds) || 0;
+      return res.json({
+        total_beds: total,
+        occupied_beds: occupied,
+        free_beds: Math.max(0, total - occupied),
+        source: 'existing_module_counts',
+      });
+    }
+    const [allBeds, occupiedBeds] = await Promise.all([
+      supabase.from('icu_beds').select('id', { count: 'exact', head: true }),
+      supabase.from('icu_beds').select('id', { count: 'exact', head: true }).eq('status', 'occupied'),
+    ]);
+    const total = allBeds.count || 0;
+    const occupied = occupiedBeds.count || 0;
+    res.json({
+      total_beds: total,
+      occupied_beds: occupied,
+      free_beds: Math.max(0, total - occupied),
+      source: 'icu_beds',
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 }
 
@@ -488,13 +532,16 @@ export async function appointmentsBook(req, res) {
       reminderSms: body.reminder_sms,
       notes: body.notes,
       sourceModule: body.source_module || body.clinic || 'appointments',
+      vaccineCode: body.vaccine_code || body.antigen || null,
+      doseNo: body.dose_no != null ? body.dose_no : null,
+      allowEarly: Boolean(body.allow_early || body.force),
       actor: actorFrom(req),
       req,
     });
     res.status(201).json(appt);
   } catch (err) {
-    const status = err.code === 'DOUBLE_BOOK' ? 409 : 400;
-    res.status(status).json({ error: err.message, code: err.code });
+    const status = err.code === 'DOUBLE_BOOK' ? 409 : err.code === 'IMM_TOO_EARLY' ? 422 : 400;
+    res.status(status).json({ error: err.message, code: err.code, meta: err.meta || undefined });
   }
 }
 
@@ -531,6 +578,24 @@ export async function appointmentsPatch(req, res) {
   } catch (err) {
     const status = err.code === 'DOUBLE_BOOK' ? 409 : 400;
     res.status(status).json({ error: err.message, code: err.code });
+  }
+}
+
+/**
+ * Bulk / day-before SMS reminders (HTML 2.2).
+ * Body/query: { date? } — defaults to tomorrow UTC.
+ */
+export async function appointmentsSendReminders(req, res) {
+  try {
+    const date = req.body?.date || req.query?.date || null;
+    const result = await sendAppointmentReminders({
+      date,
+      actor: actorFrom(req),
+      req,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 }
 

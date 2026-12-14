@@ -8,6 +8,92 @@ import { addChargeLine } from './billingService.js';
 import { writeAuditLog } from './auditService.js';
 
 /**
+ * Snapshot allergies / weight / pregnancy / key labs for prescribe safety (REQ-5).
+ */
+async function loadPrescribeSafetyContext(patientId, opdVisitId = null) {
+  const { data: patient } = await supabase
+    .from('profiles')
+    .select('id, allergies, sex')
+    .eq('id', patientId)
+    .maybeSingle();
+
+  let weightKg = null;
+  const readWeight = (visit) => {
+    if (!visit) return null;
+    const w = visit.vitals?.weight ?? visit.vitals?.weight_kg;
+    return w != null && w !== '' ? Number(w) : null;
+  };
+  if (opdVisitId) {
+    const { data: visit } = await supabase
+      .from('opd_visits')
+      .select('vitals')
+      .eq('id', opdVisitId)
+      .maybeSingle();
+    weightKg = readWeight(visit);
+  }
+  if (weightKg == null) {
+    const { data: lastVisit } = await supabase
+      .from('opd_visits')
+      .select('vitals, created_at')
+      .eq('patient_id', patientId)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    weightKg = readWeight(lastVisit);
+  }
+
+  let pregnancyStatus = 'unknown';
+  const { data: anc } = await supabase
+    .from('anc_pregnancies')
+    .select('id, status, edd, created_at')
+    .eq('patient_id', patientId)
+    .eq('status', 'active')
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (anc) {
+    pregnancyStatus = anc.edd ? `pregnant (EDD ${String(anc.edd).slice(0, 10)})` : 'pregnant';
+  } else if (patient?.sex && String(patient.sex).toLowerCase().startsWith('m')) {
+    pregnancyStatus = 'not_applicable';
+  } else {
+    pregnancyStatus = 'not_pregnant_or_unknown';
+  }
+
+  const keyLabs = [];
+  const { data: recentOrders } = await supabase
+    .from('lab_orders')
+    .select(
+      'id, request_no, status, created_at, items:lab_order_items(id, status, test:lab_tests(name, code), result:lab_results(value, result_text, result_value))'
+    )
+    .eq('patient_id', patientId)
+    .in('status', ['verified', 'sent', 'completed', 'results_ready'])
+    .order('created_at', { ascending: false })
+    .limit(3);
+  for (const order of recentOrders || []) {
+    for (const item of order.items || []) {
+      const res = item.result || {};
+      const val = res.value ?? res.result_value ?? res.result_text;
+      if (val == null || val === '') continue;
+      keyLabs.push({
+        test: item.test?.name || item.test?.code || 'Lab',
+        value: String(val),
+        at: order.created_at,
+        request_no: order.request_no,
+      });
+      if (keyLabs.length >= 8) break;
+    }
+    if (keyLabs.length >= 8) break;
+  }
+
+  return {
+    allergies: patient?.allergies || null,
+    weight_kg: Number.isFinite(weightKg) ? weightKg : null,
+    pregnancy_status: pregnancyStatus,
+    key_labs: keyLabs,
+  };
+}
+
+/**
  * Create prescription from OPD Prescribe handoff.
  */
 export async function createPrescription({
@@ -21,6 +107,8 @@ export async function createPrescription({
   if (!patientId) throw new Error('patientId required');
   if (!Array.isArray(items) || !items.length) throw new Error('items[] required');
 
+  const safety = await loadPrescribeSafetyContext(patientId, opdVisitId);
+
   const encounter = await createEncounter({
     patientId,
     module: 'pharmacy',
@@ -31,24 +119,37 @@ export async function createPrescription({
   });
 
   const first = items[0];
-  const { data: rx, error } = await supabase
-    .from('prescriptions')
-    .insert({
-      patient_id: patientId,
-      doctor_id: actor.id || null,
-      medication: first.medication_text || first.name || 'Prescription',
-      dosage: first.dosage || null,
-      frequency: first.frequency || null,
-      quantity: first.quantity || 1,
-      instructions: notes || first.instructions || null,
-      status: 'pending',
-      opd_visit_id: opdVisitId || null,
-      encounter_id: encounter.id,
-      source: 'OPD',
-    })
-    .select('*')
-    .single();
+  const baseRx = {
+    patient_id: patientId,
+    doctor_id: actor.id || null,
+    medication: first.medication_text || first.name || 'Prescription',
+    dosage: first.dosage || null,
+    frequency: first.frequency || null,
+    quantity: first.quantity || 1,
+    instructions: notes || first.instructions || null,
+    status: 'pending',
+    opd_visit_id: opdVisitId || null,
+    encounter_id: encounter.id,
+    source: 'OPD',
+  };
+  const withSafety = {
+    ...baseRx,
+    allergies: safety.allergies,
+    weight_kg: safety.weight_kg,
+    pregnancy_status: safety.pregnancy_status,
+    key_labs: safety.key_labs,
+  };
+  let { data: rx, error } = await supabase.from('prescriptions').insert(withSafety).select('*').single();
+  if (error && /allergies|weight_kg|pregnancy_status|key_labs|column .* does not exist/i.test(error.message)) {
+    ({ data: rx, error } = await supabase.from('prescriptions').insert(baseRx).select('*').single());
+    if (!error && rx) {
+      rx = { ...rx, ...safety, _safety_persisted: false };
+    }
+  }
   if (error) throw error;
+  if (rx && rx._safety_persisted !== false) {
+    rx = { ...rx, _safety_persisted: true };
+  }
 
   await supabase.from('encounters').update({ source_id: rx.id }).eq('id', encounter.id);
 
@@ -99,7 +200,7 @@ export async function listToDispense() {
   const patientIds = [...new Set((list || []).map((r) => r.patient_id).filter(Boolean))];
   const { data: patients } = await supabase
     .from('profiles')
-    .select('id, full_name, mrn')
+    .select('id, full_name, mrn, allergies, sex, date_of_birth, phone')
     .in('id', patientIds);
   const patientMap = Object.fromEntries((patients || []).map((p) => [p.id, p]));
 

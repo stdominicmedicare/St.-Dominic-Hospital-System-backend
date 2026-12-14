@@ -46,7 +46,7 @@ export async function listOpdQueue({ date = null, status = null, stage = null } 
   let q = supabase
     .from('opd_visits')
     .select(
-      '*, patient:profiles!opd_visits_patient_id_fkey(id, full_name, mrn, phone, sex, date_of_birth), doctor:profiles!opd_visits_doctor_id_fkey(id, full_name)'
+      '*, patient:profiles!opd_visits_patient_id_fkey(id, full_name, mrn, phone, sex, date_of_birth, allergies), doctor:profiles!opd_visits_doctor_id_fkey(id, full_name)'
     )
     .eq('visit_date', vd)
     .neq('status', 'cancelled');
