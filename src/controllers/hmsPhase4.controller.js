@@ -2,6 +2,7 @@
  * Phase 4 HMS — HIV portal, home dashboard alerts, reports & export.
  */
 import * as hiv from '../services/hivService.js';
+import * as hei from '../services/heiService.js';
 import * as dashboard from '../services/dashboardService.js';
 import * as reports from '../services/reportsService.js';
 import { normalizeFlags, canSeePortal } from '../permissions/hmsRoles.js';
@@ -178,6 +179,46 @@ export async function hivRefillMark(req, res) {
 export async function hivSyncLtfu(req, res) {
   try {
     res.json(await hiv.syncLtfuFlags(actorFrom(req), req));
+  } catch (err) {
+    handle(err, res);
+  }
+}
+
+// ---------- HEI (REQ-8) ----------
+export async function hivHeiList(req, res) {
+  try {
+    res.json(
+      await hei.listHeiEnrollments({
+        dueOnly: String(req.query.due || '') === '1',
+        showName: showNames(req),
+      })
+    );
+  } catch (err) {
+    handle(err, res);
+  }
+}
+
+export async function hivHeiGet(req, res) {
+  try {
+    res.json(await hei.getHeiEnrollment(req.params.id, { showName: showNames(req) }));
+  } catch (err) {
+    handle(err, res);
+  }
+}
+
+export async function hivHeiRecordTest(req, res) {
+  try {
+    const row = await hei.recordHeiTest(req.params.id, req.body || {}, actorFrom(req), req);
+    res.json(row);
+  } catch (err) {
+    handle(err, res);
+  }
+}
+
+export async function hivHeiRecordProphylaxis(req, res) {
+  try {
+    const row = await hei.recordHeiProphylaxis(req.params.id, req.body || {}, actorFrom(req), req);
+    res.json(row);
   } catch (err) {
     handle(err, res);
   }

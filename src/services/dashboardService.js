@@ -107,23 +107,28 @@ export async function buildAlerts({ canAccessHiv = false } = {}) {
   const alerts = [];
   const today = isoDate(new Date());
 
-  // Critical lab (last 7 days)
+  // Critical lab (from lab_results — REQ-3: never present draft as clinically final)
   try {
-    const { data: items } = await supabase
-      .from('lab_order_items')
-      .select('id, order_id, is_critical, result_value, status, test_name, lab_tests(name)')
+    const { data: results } = await supabase
+      .from('lab_results')
+      .select(
+        'id, value, is_critical, locked, item_id, lab_order_items(id, status, order_id, test:lab_tests(name))'
+      )
       .eq('is_critical', true)
-      .in('status', ['resulted', 'verified', 'entered'])
+      .order('entered_at', { ascending: false })
       .limit(20);
-    for (const it of items || []) {
-      const name = it.lab_tests?.name || it.test_name || 'Lab result';
+    for (const r of results || []) {
+      const item = Array.isArray(r.lab_order_items) ? r.lab_order_items[0] : r.lab_order_items;
+      const name = item?.test?.name || 'Lab result';
+      const verified = Boolean(r.locked);
       alerts.push({
-        id: `lab-${it.id}`,
+        id: `lab-${r.id}`,
         kind: 'critical',
-        pill: 'Critical',
-        message: `${name}${it.result_value != null ? ` ${it.result_value}` : ''}`,
+        pill: verified ? 'Critical · Verified' : 'Critical · Unverified',
+        message: `${name}${r.value != null ? ` ${r.value}` : ''} (${verified ? 'Verified' : 'Unverified'})`,
         to: '/hms/lab',
         module: 'lab',
+        verification_status: verified ? 'verified' : 'unverified',
       });
     }
   } catch {

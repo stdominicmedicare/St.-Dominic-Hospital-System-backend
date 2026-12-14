@@ -25,6 +25,7 @@ import * as p2 from '../controllers/hmsPhase2.controller.js';
 import * as p3 from '../controllers/hmsPhase3.controller.js';
 import * as p4 from '../controllers/hmsPhase4.controller.js';
 import * as p5 from '../controllers/hmsPhase5.controller.js';
+import * as cref from '../controllers/clinicalReferral.controller.js';
 
 const router = Router();
 router.use(authMiddleware);
@@ -231,6 +232,17 @@ router.get('/icu-bed-summary', p1.icuBedSummary);
 // --- OPD queue + workflow (01); handoffs remain below ---
 router.get('/opd/queue', requirePortal('opd'), p1.opdQueue);
 router.get('/opd/kpis', requirePortal('opd'), p1.opdKpis);
+
+// REQ-2 — Doctor referral inbox (OPD) + shared create/list
+router.get('/referrals/inbox', requirePortal('opd'), cref.inbox);
+router.get('/referrals', requirePortal('opd'), cref.list);
+router.post('/referrals', requirePortal('opd', { minLevel: 'edit' }), cref.create);
+router.patch(
+  '/referrals/:id',
+  requirePortal('opd', { minLevel: 'edit' }),
+  requireOpdAction('consult'),
+  cref.updateStatus
+);
 router.post(
   '/opd/check-in',
   requirePortal('opd', { minLevel: 'edit' }),
@@ -286,6 +298,25 @@ router.post(
   p2.opdComplete
 );
 
+// REQ-4 — OPD emergency route to ICU & Ambulance
+router.post(
+  '/opd/:visitId/request-icu',
+  requirePortal('opd', { minLevel: 'edit' }),
+  requireOpdAction('consult'),
+  p1.opdRequestIcu
+);
+router.post(
+  '/opd/:visitId/request-ambulance',
+  requirePortal('opd', { minLevel: 'edit' }),
+  requireOpdAction('consult'),
+  p1.opdRequestAmbulance
+);
+router.get(
+  '/opd/:visitId/emergency-status',
+  requirePortal('opd'),
+  p1.opdEmergencyStatus
+);
+
 // --- Laboratory (03) ---
 router.get('/lab/worklist', requirePortal('lab'), p2.labWorklist);
 router.get('/lab/catalogue', requirePortal('lab'), p2.labCatalogue);
@@ -306,6 +337,17 @@ router.post(
   requireFlag('can_verify_lab'),
   p2.labVersionResult
 );
+router.post(
+  '/lab/items/:itemId/critical-notify',
+  requirePortal('lab', { minLevel: 'edit' }),
+  p2.labCriticalNotify
+);
+router.get('/lab/orders/:id/critical-comms', requirePortal('lab'), p2.labCriticalCommsList);
+router.get('/lab/critical-comms', requirePortal('lab'), p2.labCriticalCommsList);
+
+// REQ-3 in-app notifications for requesters
+router.get('/notifications', p2.myNotifications);
+router.post('/notifications/:id/read', p2.markMyNotificationRead);
 
 // --- Pharmacy (04) ---
 router.get('/pharmacy/to-dispense', requirePortal('pharmacy'), p2.pharmacyToDispense);
@@ -350,6 +392,12 @@ router.get('/anc/pregnancies/:pregnancyId/visits', requirePortal('anc'), p3.ancV
 router.post('/anc/visits', requirePortal('anc', { minLevel: 'edit' }), p3.ancSaveVisit);
 router.post('/anc/pregnancies/:pregnancyId/refer-maternity', requirePortal('anc', { minLevel: 'edit' }), p3.ancReferMaternity);
 router.post(
+  '/anc/pregnancies/:pregnancyId/refer-doctor',
+  requirePortal('anc', { minLevel: 'edit' }),
+  cref.createFromAnc
+);
+router.get('/anc/referrals', requirePortal('anc'), cref.list);
+router.post(
   '/anc/pregnancies/:pregnancyId/defaulter-call',
   requirePortal('anc', { minLevel: 'edit' }),
   p3.ancDefaulterCall
@@ -368,6 +416,8 @@ router.post('/maternity/deliveries', requirePortal('maternity', { minLevel: 'edi
 router.get('/pnc/kpis', requirePortal('pnc'), p3.pncKpis);
 router.get('/pnc/due', requirePortal('pnc'), p3.pncDue);
 router.post('/pnc/visits', requirePortal('pnc', { minLevel: 'edit' }), p3.pncSaveVisit);
+router.post('/pnc/refer-doctor', requirePortal('pnc', { minLevel: 'edit' }), cref.createFromPnc);
+router.get('/pnc/referrals', requirePortal('pnc'), cref.list);
 
 // --- Immunization (08) ---
 router.get('/immunization/kpis', requirePortal('immunization'), p3.immKpis);
@@ -405,6 +455,16 @@ router.post('/hiv/viral-load', requirePortal('hiv', { minLevel: 'edit' }), p4.hi
 
 router.get('/hiv/refills', requirePortal('hiv'), p4.hivRefills);
 router.post('/hiv/refills', requirePortal('hiv', { minLevel: 'edit' }), p4.hivRefillMark);
+
+// REQ-8 HEI (HIV-exposed infants) — HIV portal only
+router.get('/hiv/hei', requirePortal('hiv'), p4.hivHeiList);
+router.get('/hiv/hei/:id', requirePortal('hiv'), p4.hivHeiGet);
+router.post('/hiv/hei/:id/tests', requirePortal('hiv', { minLevel: 'edit' }), p4.hivHeiRecordTest);
+router.post(
+  '/hiv/hei/:id/prophylaxis',
+  requirePortal('hiv', { minLevel: 'edit' }),
+  p4.hivHeiRecordProphylaxis
+);
 
 // --- Reports (12) ---
 router.get('/reports/catalog', requirePortal('reports'), p4.reportsCatalog);

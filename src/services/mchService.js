@@ -17,7 +17,10 @@ import {
   ageFromDob,
   evaluateAncHighRisk,
   partographAlert,
+  partographOverdue,
+  PARTOGRAPH_FHR_INTERVAL_MIN,
   defaultNextAncVisit,
+  resolveHighRiskCarePlan,
   buildPncScheduleDates,
   immunizationDoseStatus,
   daysLate,
@@ -273,8 +276,21 @@ export async function saveAncVisit(body = {}, actor = {}, req = null) {
 
   const existingVisits = await listAncVisits(preg.id);
   const visitNo = body.visit_no != null ? parseInt(body.visit_no, 10) : (existingVisits.length || 0) + 1;
-  const nextVisit =
-    body.next_visit_date || defaultNextAncVisit(visitDate, { highRisk: risk.high_risk });
+
+  // REQ-1: high-risk / critical → block routine auto-book; require care plan + shorter interval
+  let nextVisit = null;
+  let carePlan = null;
+  if (risk.high_risk) {
+    carePlan = resolveHighRiskCarePlan({
+      fromDate: visitDate,
+      carePlanActions: body.care_plan_actions,
+      carePlanIntervalDays: body.care_plan_interval_days,
+      nextVisitDate: body.next_visit_date || null,
+    });
+    nextVisit = carePlan.nextVisitDate;
+  } else {
+    nextVisit = body.next_visit_date || defaultNextAncVisit(visitDate, { highRisk: false });
+  }
 
   const payload = {
     pregnancy_id: preg.id,
@@ -296,9 +312,27 @@ export async function saveAncVisit(body = {}, actor = {}, req = null) {
     next_visit_date: nextVisit,
     notes: body.notes || null,
     created_by: actor.id || null,
+    care_plan_actions: carePlan?.actions || body.care_plan_actions || null,
+    care_plan_interval_days: carePlan?.intervalDays ?? (body.care_plan_interval_days != null
+      ? parseInt(body.care_plan_interval_days, 10)
+      : null),
+    care_plan_recorded_at: carePlan ? new Date().toISOString() : null,
   };
 
-  const { data: visit, error } = await supabase.from('anc_visits').insert(payload).select('*').single();
+  let { data: visit, error } = await supabase.from('anc_visits').insert(payload).select('*').single();
+  if (error && /care_plan_|column .* does not exist/i.test(error.message || '')) {
+    const {
+      care_plan_actions: _a,
+      care_plan_interval_days: _i,
+      care_plan_recorded_at: _r,
+      ...withoutCarePlan
+    } = payload;
+    ({ data: visit, error } = await supabase
+      .from('anc_visits')
+      .insert(withoutCarePlan)
+      .select('*')
+      .single());
+  }
   if (error) throw error;
 
   await supabase
@@ -648,7 +682,7 @@ export async function addPartographEntry(admissionId, body = {}, actor = {}, req
       cervix_cm: payload.cervix_cm ?? adm.cervix_cm,
       fhr: payload.fhr ?? adm.fhr,
       contractions_per_10min: payload.contractions_per_10min ?? adm.contractions_per_10min,
-      next_check_at: new Date(Date.now() + 30 * 60000).toISOString(),
+      next_check_at: new Date(Date.now() + PARTOGRAPH_FHR_INTERVAL_MIN * 60000).toISOString(),
       updated_at: new Date().toISOString(),
     })
     .eq('id', admissionId);
@@ -666,22 +700,46 @@ export async function addPartographEntry(admissionId, body = {}, actor = {}, req
     req,
   });
 
+  const nextCheckAt = new Date(Date.now() + PARTOGRAPH_FHR_INTERVAL_MIN * 60000).toISOString();
   return {
     ...data,
     urgent: alert.urgent,
     expected_cervix_cm: alert.expected_cervix ?? alert.expected_cervix_cm ?? null,
     hours_in_labour: Math.round(hours * 10) / 10,
+    next_check_at: nextCheckAt,
+    interval_min: PARTOGRAPH_FHR_INTERVAL_MIN,
   };
 }
 
 export async function listPartograph(admissionId) {
-  const { data, error } = await supabase
-    .from('partograph_entries')
-    .select('*')
-    .eq('admission_id', admissionId)
-    .order('recorded_at', { ascending: true });
+  const [{ data, error }, { data: adm }] = await Promise.all([
+    supabase
+      .from('partograph_entries')
+      .select('*')
+      .eq('admission_id', admissionId)
+      .order('recorded_at', { ascending: true }),
+    supabase
+      .from('maternity_admissions')
+      .select('id, next_check_at, admitted_at, cervix_cm, fhr')
+      .eq('id', admissionId)
+      .maybeSingle(),
+  ]);
   if (error) throw error;
-  return data || [];
+  const entries = data || [];
+  const last = entries.length ? entries[entries.length - 1] : null;
+  const overdue = partographOverdue({
+    nextCheckAt: adm?.next_check_at || null,
+    lastRecordedAt: last?.recorded_at || null,
+  });
+  return {
+    entries,
+    next_check_at: adm?.next_check_at || overdue.due_at,
+    overdue: overdue.overdue,
+    minutes_overdue: overdue.minutes_overdue,
+    interval_min: overdue.interval_min,
+    fhr_alert_low: 110,
+    fhr_alert_high: 160,
+  };
 }
 
 export async function saveDelivery(body = {}, actor = {}, req = null) {
@@ -815,6 +873,33 @@ export async function saveDelivery(body = {}, actor = {}, req = null) {
       bcgGiven: Boolean(nb.bcg_given),
       opv0Given: Boolean(nb.opv0_given),
     });
+
+    // REQ-8: HEI enroll when mother HIV-positive (gated tables; soft-fail if migration pending)
+    try {
+      let motherHiv = null;
+      if (adm.pregnancy_id) {
+        const { data: preg } = await supabase
+          .from('anc_pregnancies')
+          .select('hiv_status')
+          .eq('id', adm.pregnancy_id)
+          .maybeSingle();
+        motherHiv = preg?.hiv_status;
+      }
+      if (String(motherHiv || '').toLowerCase() === 'positive') {
+        const { enrollHeiFromDelivery } = await import('./heiService.js');
+        await enrollHeiFromDelivery({
+          babyPatientId: babyPatient.id,
+          motherPatientId: adm.patient_id,
+          deliveryId: delivery.id,
+          newbornId: newborn.id,
+          dob: deliveryDate,
+          actor,
+          req,
+        });
+      }
+    } catch {
+      /* HEI optional until migration / HIV portal */
+    }
   }
 
   // Delivery charge

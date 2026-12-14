@@ -3,6 +3,7 @@
  */
 import * as mch from '../services/mchService.js';
 import { canAccessHiv, maskPregnancyHiv } from '../utils/hivPrivacy.js';
+import { openReferralsByPatientIds } from '../services/referralService.js';
 
 function actorFrom(req) {
   return {
@@ -38,7 +39,23 @@ export async function ancList(req, res) {
     });
     // REQ-35: mask HIV status unless can_access_hiv
     const allowed = canAccessHiv(req);
-    res.json((rows || []).map((r) => maskPregnancyHiv(r, allowed)));
+    let openByPatient = {};
+    try {
+      openByPatient = await openReferralsByPatientIds((rows || []).map((r) => r.patient_id));
+    } catch {
+      openByPatient = {};
+    }
+    res.json(
+      (rows || []).map((r) => {
+        const masked = maskPregnancyHiv(r, allowed);
+        const referral = openByPatient[r.patient_id] || null;
+        return {
+          ...masked,
+          open_referral: referral,
+          referral_status_label: referral?.status_label || null,
+        };
+      })
+    );
   } catch (err) {
     handle(err, res);
   }
@@ -66,6 +83,9 @@ export async function ancSaveVisit(req, res) {
     const row = await mch.saveAncVisit(req.body || {}, actorFrom(req), req);
     res.status(201).json(row);
   } catch (err) {
+    if (err.code === 'CARE_PLAN_REQUIRED' || err.code === 'CARE_PLAN_INTERVAL') {
+      return res.status(err.status || 400).json({ error: err.message, code: err.code });
+    }
     handle(err, res);
   }
 }
@@ -179,7 +199,23 @@ export async function pncKpis(req, res) {
 
 export async function pncDue(req, res) {
   try {
-    res.json(await mch.listPncDue({ includeMissed: req.query.missed !== '0' }));
+    const rows = await mch.listPncDue({ includeMissed: req.query.missed !== '0' });
+    let openByPatient = {};
+    try {
+      openByPatient = await openReferralsByPatientIds((rows || []).map((r) => r.mother_id));
+    } catch {
+      openByPatient = {};
+    }
+    res.json(
+      (rows || []).map((r) => {
+        const referral = openByPatient[r.mother_id] || null;
+        return {
+          ...r,
+          open_referral: referral,
+          referral_status_label: referral?.status_label || null,
+        };
+      })
+    );
   } catch (err) {
     handle(err, res);
   }

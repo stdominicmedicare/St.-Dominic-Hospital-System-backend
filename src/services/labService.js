@@ -8,6 +8,7 @@ import { createEncounter, updateEncounterStatus } from './encounterService.js';
 import { addChargeLine } from './billingService.js';
 import { writeAuditLog } from './auditService.js';
 import { assertPayBeforeAllowed, paymentStatusForSource } from './paymentPolicyService.js';
+import { createStaffNotification } from './staffNotificationService.js';
 
 const ORDER_FLOW = [
   'requested',
@@ -26,6 +27,43 @@ function normalizeOrderStatus(status) {
     resulted: 'result_entered',
   };
   return map[status] || status;
+}
+
+/** REQ-3: clinical finality — never treat result_entered as final. */
+export function isLabResultFinal(resultOrStatus) {
+  if (!resultOrStatus) return false;
+  if (typeof resultOrStatus === 'string') {
+    return ['verified', 'sent', 'completed'].includes(normalizeOrderStatus(resultOrStatus));
+  }
+  if (resultOrStatus.locked === true) return true;
+  const st = resultOrStatus.status;
+  return st ? ['verified', 'sent', 'completed'].includes(normalizeOrderStatus(st)) : false;
+}
+
+export function labDisplayStatusLabel(status, result = null) {
+  const st = normalizeOrderStatus(status);
+  if (result?.value != null && result.value !== '' && !isLabResultFinal(result) && !isLabResultFinal(st)) {
+    return 'Unverified';
+  }
+  if (st === 'result_entered' || st === 'resulted') return 'Unverified';
+  if (st === 'verified') return 'Verified';
+  if (st === 'sent') return 'Sent';
+  return st;
+}
+
+async function notifyLabRequester({ order, type, title, body, resourceId, meta = {} }) {
+  const requesterId = order?.ordered_by;
+  if (!requesterId) return null;
+  return createStaffNotification({
+    userId: requesterId,
+    type,
+    title,
+    body,
+    resourceType: 'lab_order',
+    resourceId: resourceId || order.id,
+    patientId: order.patient_id,
+    meta,
+  });
 }
 
 export function flagResultValue(value, test) {
@@ -207,6 +245,8 @@ export async function advanceLabOrder({
     if (sampleType) patch.sample_type = sampleType;
   }
   if (target === 'sent') {
+    // REQ-3: block send while any critical result lacks a communication trail
+    await assertCriticalCommsComplete(orderId);
     patch.sent_at = new Date().toISOString();
   }
 
@@ -245,6 +285,17 @@ export async function advanceLabOrder({
     after: { status: target },
     req,
   });
+
+  if (target === 'sent') {
+    await notifyLabRequester({
+      order,
+      type: 'lab_sent',
+      title: 'Lab results sent',
+      body: `Order ${order.request_no || orderId} results are available.`,
+      resourceId: orderId,
+      meta: { status: 'sent' },
+    });
+  }
 
   return data;
 }
@@ -370,7 +421,186 @@ export async function verifyResult({ itemId, actor = {}, req = null }) {
     req,
   });
 
+  // REQ-3: notify requester on verify (in-app)
+  if (item.order) {
+    const testName = item.test?.name || 'Lab result';
+    await notifyLabRequester({
+      order: item.order,
+      type: result.is_critical ? 'lab_critical_verified' : 'lab_verified',
+      title: result.is_critical ? `Critical lab verified: ${testName}` : `Lab verified: ${testName}`,
+      body: `${testName} = ${result.value ?? '—'} (${result.is_critical ? 'CRITICAL · ' : ''}Verified)`,
+      resourceId: item.order_id,
+      meta: {
+        item_id: itemId,
+        result_id: result.id,
+        is_critical: Boolean(result.is_critical),
+        verification_status: 'verified',
+      },
+    });
+  }
+
   return result;
+}
+
+/**
+ * REQ-3: immutable critical communication trail (who / when / channel / read-back).
+ */
+export async function recordCriticalCommunication(body = {}, actor = {}, req = null) {
+  const itemId = body.item_id;
+  if (!itemId) {
+    const err = new Error('item_id is required');
+    err.status = 400;
+    throw err;
+  }
+  const notifiedName = String(body.notified_name || '').trim();
+  if (!notifiedName) {
+    const err = new Error('notified_name is required');
+    err.status = 400;
+    throw err;
+  }
+  const channel = ['phone', 'in_person', 'in_app', 'other'].includes(body.channel)
+    ? body.channel
+    : null;
+  if (!channel) {
+    const err = new Error('channel must be phone|in_person|in_app|other');
+    err.status = 400;
+    throw err;
+  }
+  const readBack = Boolean(body.read_back_confirmed);
+  if (!readBack) {
+    const err = new Error('read_back_confirmed is required for critical notification');
+    err.status = 400;
+    throw err;
+  }
+
+  const { data: item } = await supabase
+    .from('lab_order_items')
+    .select('*, order:lab_orders(*), result:lab_results(*), test:lab_tests(*)')
+    .eq('id', itemId)
+    .single();
+  if (!item) throw new Error('Lab item not found');
+  const resultRow = Array.isArray(item.result) ? item.result[0] : item.result;
+  if (!resultRow) throw new Error('Enter result before recording critical notification');
+  if (!resultRow.is_critical) {
+    const err = new Error('Result is not flagged critical');
+    err.status = 400;
+    throw err;
+  }
+
+  const now = new Date().toISOString();
+  const row = {
+    result_id: resultRow.id,
+    order_id: item.order_id,
+    item_id: itemId,
+    patient_id: item.order?.patient_id || null,
+    notified_user_id: body.notified_user_id || null,
+    notified_name: notifiedName,
+    notified_at: body.notified_at || now,
+    channel,
+    read_back_confirmed: true,
+    read_back_at: now,
+    notes: body.notes != null ? String(body.notes).trim() : null,
+    recorded_by: actor.id || null,
+    created_at: now,
+  };
+
+  const { data, error } = await supabase
+    .from('lab_critical_communications')
+    .insert(row)
+    .select('*')
+    .single();
+  if (error) throw error;
+
+  await writeAuditLog({
+    actorId: actor.id || null,
+    actorEmail: actor.email || null,
+    actorRole: actor.role || null,
+    action: 'create',
+    resourceType: 'lab_critical_communication',
+    resourceId: data.id,
+    patientId: row.patient_id,
+    module: 'lab',
+    after: data,
+    metadata: {
+      action: 'critical_notify',
+      channel,
+      notified_name: notifiedName,
+      read_back_confirmed: true,
+    },
+    req,
+  });
+
+  // Also ping requester in-app when critical is communicated
+  if (item.order) {
+    await notifyLabRequester({
+      order: item.order,
+      type: 'lab_critical',
+      title: `Critical lab notified: ${item.test?.name || 'result'}`,
+      body: `${item.test?.name || 'Result'} = ${resultRow.value ?? '—'} · notified ${notifiedName} via ${channel}`,
+      resourceId: item.order_id,
+      meta: { communication_id: data.id, is_critical: true },
+    });
+  }
+
+  return data;
+}
+
+export async function listCriticalCommunications({ orderId = null, itemId = null, resultId = null } = {}) {
+  let q = supabase
+    .from('lab_critical_communications')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(100);
+  if (orderId) q = q.eq('order_id', orderId);
+  if (itemId) q = q.eq('item_id', itemId);
+  if (resultId) q = q.eq('result_id', resultId);
+  const { data, error } = await q;
+  if (error) {
+    if (/lab_critical_communications|schema cache|does not exist/i.test(error.message || '')) {
+      return [];
+    }
+    throw error;
+  }
+  return data || [];
+}
+
+async function assertCriticalCommsComplete(orderId) {
+  const { data: items } = await supabase
+    .from('lab_order_items')
+    .select('id, result:lab_results(id, is_critical, locked, value)')
+    .eq('order_id', orderId);
+  const criticalIds = [];
+  for (const it of items || []) {
+    const r = Array.isArray(it.result) ? it.result[0] : it.result;
+    if (r?.is_critical) criticalIds.push(r.id);
+  }
+  if (!criticalIds.length) return;
+
+  const { data: comms, error } = await supabase
+    .from('lab_critical_communications')
+    .select('result_id')
+    .in('result_id', criticalIds);
+  if (error) {
+    if (/lab_critical_communications|schema cache|does not exist/i.test(error.message || '')) {
+      const err = new Error(
+        'Critical communication table missing — apply migration 20261215_phase4_lab_critical_trail.sql'
+      );
+      err.status = 503;
+      err.code = 'MIGRATION_REQUIRED';
+      throw err;
+    }
+    throw error;
+  }
+  const covered = new Set((comms || []).map((c) => c.result_id));
+  const missing = criticalIds.filter((id) => !covered.has(id));
+  if (missing.length) {
+    const err = new Error(
+      'Critical result requires notification trail (who / when / channel / read-back) before Send'
+    );
+    err.status = 400;
+    err.code = 'CRITICAL_NOTIFY_REQUIRED';
+    throw err;
+  }
 }
 
 /**
@@ -507,7 +737,21 @@ export async function listWorklist({ status = null, pendingOnly = true } = {}) {
       sourceTable: 'lab_orders',
       sourceId: o.id,
     });
-    enriched.push({ ...o, payment });
+    const items = (o.items || []).map((it) => {
+      const result = Array.isArray(it.result) ? it.result[0] : it.result;
+      return {
+        ...it,
+        result,
+        display_status: labDisplayStatusLabel(it.status, result),
+        is_final: isLabResultFinal(result) || isLabResultFinal(it.status),
+      };
+    });
+    enriched.push({
+      ...o,
+      items,
+      payment,
+      display_status: labDisplayStatusLabel(o.status),
+    });
   }
   return enriched;
 }

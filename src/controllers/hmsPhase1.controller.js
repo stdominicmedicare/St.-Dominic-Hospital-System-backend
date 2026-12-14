@@ -24,6 +24,12 @@ import {
   bookFollowUpFromOpd,
   getOpdKpis,
 } from '../services/opdService.js';
+import { openReferralsByPatientIds } from '../services/referralService.js';
+import {
+  requestIcuFromOpd,
+  requestAmbulanceFromOpd,
+  getOpdEmergencyStatus,
+} from '../services/opdEmergencyService.js';
 import {
   bookAppointment,
   updateAppointmentStatus,
@@ -373,15 +379,27 @@ export async function opdQueue(req, res) {
       status: req.query.status || null,
       stage: req.query.stage || null,
     });
-    const withMeta = rows.map((r) => ({
-      ...r,
-      wait_min: r.checked_in_at
-        ? Math.max(0, Math.round((Date.now() - new Date(r.checked_in_at).getTime()) / 60000))
-        : null,
-      step_index: opdStatusToStep(r.status),
-      steps: OPD_STEPS,
-      age: ageFromDob(r.patient?.date_of_birth),
-    }));
+    let openByPatient = {};
+    try {
+      openByPatient = await openReferralsByPatientIds(rows.map((r) => r.patient_id));
+    } catch {
+      openByPatient = {};
+    }
+    const withMeta = rows.map((r) => {
+      const referral = openByPatient[r.patient_id] || null;
+      return {
+        ...r,
+        wait_min: r.checked_in_at
+          ? Math.max(0, Math.round((Date.now() - new Date(r.checked_in_at).getTime()) / 60000))
+          : null,
+        step_index: opdStatusToStep(r.status),
+        steps: OPD_STEPS,
+        age: ageFromDob(r.patient?.date_of_birth),
+        // REQ-2: surface referred / pending review on queue
+        open_referral: referral,
+        referral_status_label: referral?.status_label || null,
+      };
+    });
     res.json(withMeta);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -443,6 +461,40 @@ export async function opdBookFollowUp(req, res) {
   } catch (err) {
     const status = err.code === 'DOUBLE_BOOK' ? 409 : 400;
     res.status(status).json({ error: err.message, code: err.code });
+  }
+}
+
+/** REQ-4: OPD → ICU transfer request */
+export async function opdRequestIcu(req, res) {
+  try {
+    const row = await requestIcuFromOpd(req.params.visitId || req.params.id, req.body || {}, actorFrom(req), req);
+    res.status(201).json(row);
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
+}
+
+/** REQ-4: OPD → ambulance request */
+export async function opdRequestAmbulance(req, res) {
+  try {
+    const row = await requestAmbulanceFromOpd(
+      req.params.visitId || req.params.id,
+      req.body || {},
+      actorFrom(req),
+      req
+    );
+    res.status(201).json(row);
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
+}
+
+/** REQ-4: latest ICU + ambulance status for visit patient */
+export async function opdEmergencyStatus(req, res) {
+  try {
+    res.json(await getOpdEmergencyStatus(req.params.visitId || req.params.id));
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
   }
 }
 

@@ -98,6 +98,44 @@ export function evaluateEnrollmentFlags(enrollment, today = new Date()) {
  * Mask patient identity in list payloads.
  * showName=true only when caller has full HIV portal access.
  */
+/**
+ * REQ-8 HEI schedules (configurable constants — site PMTCT policy may adjust).
+ * Offsets from infant DOB / delivery date.
+ */
+export const HEI_TEST_SCHEDULE = [
+  { test_code: 'pcr_birth', label: 'HIV PCR · birth / <72h', offsetDays: 0 },
+  { test_code: 'pcr_6w', label: 'HIV PCR · 6 weeks', offsetDays: 42 },
+  { test_code: 'pcr_9m', label: 'HIV PCR · 9 months', offsetDays: 274 },
+  { test_code: 'ab_18m', label: 'HIV Ab · 18 months', offsetDays: 548 },
+];
+
+export const HEI_PROPHYLAXIS_SCHEDULE = [
+  { dose_code: 'nvp_start', label: 'NVP start', regimen: 'NVP', offsetDays: 0 },
+  { dose_code: 'nvp_6w', label: 'NVP / AZT review · 6 weeks', regimen: 'NVP/AZT', offsetDays: 42 },
+  { dose_code: 'nvp_12w', label: 'Prophylaxis complete check · 12 weeks', regimen: 'NVP/AZT', offsetDays: 84 },
+];
+
+export function addDaysIso(dateStr, days) {
+  const d = toDate(dateStr);
+  if (!d) return null;
+  d.setUTCDate(d.getUTCDate() + Number(days || 0));
+  return isoDate(d);
+}
+
+export function buildHeiTestSchedule(dob) {
+  return HEI_TEST_SCHEDULE.map((s) => ({
+    ...s,
+    due_date: addDaysIso(dob, s.offsetDays),
+  }));
+}
+
+export function buildHeiProphylaxisSchedule(dob) {
+  return HEI_PROPHYLAXIS_SCHEDULE.map((s) => ({
+    ...s,
+    due_date: addDaysIso(dob, s.offsetDays),
+  }));
+}
+
 export function maskHivClient(row, { showName = false } = {}) {
   if (!row) return row;
   const patient = row.patient || null;

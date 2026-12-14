@@ -60,6 +60,58 @@ export function evaluateAncHighRisk({
   return { high_risk: reasons.length > 0, reasons };
 }
 
+/** REQ-6: FHR / cervix observation cadence (minutes) — not hard-coded only in JSX. */
+export const PARTOGRAPH_FHR_INTERVAL_MIN = Number(process.env.PARTOGRAPH_FHR_INTERVAL_MIN) || 30;
+
+/**
+ * Overdue when last observation (or next_check_at) is past threshold.
+ */
+export function partographOverdue({
+  nextCheckAt = null,
+  lastRecordedAt = null,
+  now = new Date(),
+  intervalMin = PARTOGRAPH_FHR_INTERVAL_MIN,
+} = {}) {
+  const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  if (nextCheckAt) {
+    const due = new Date(nextCheckAt).getTime();
+    if (!Number.isNaN(due) && nowMs > due) {
+      return {
+        overdue: true,
+        minutes_overdue: Math.round((nowMs - due) / 60000),
+        due_at: nextCheckAt,
+        interval_min: intervalMin,
+      };
+    }
+    return { overdue: false, minutes_overdue: 0, due_at: nextCheckAt, interval_min: intervalMin };
+  }
+  if (lastRecordedAt) {
+    const last = new Date(lastRecordedAt).getTime();
+    const due = last + intervalMin * 60000;
+    if (!Number.isNaN(last) && nowMs > due) {
+      return {
+        overdue: true,
+        minutes_overdue: Math.round((nowMs - due) / 60000),
+        due_at: new Date(due).toISOString(),
+        interval_min: intervalMin,
+      };
+    }
+    return {
+      overdue: false,
+      minutes_overdue: 0,
+      due_at: new Date(due).toISOString(),
+      interval_min: intervalMin,
+    };
+  }
+  return { overdue: false, minutes_overdue: 0, due_at: null, interval_min: intervalMin };
+}
+
+/** Action-line expected cervix (cm) for chart ReferenceLine series. */
+export function partographActionLineCervix(hoursSinceActiveLabour) {
+  if (hoursSinceActiveLabour == null || Number.isNaN(Number(hoursSinceActiveLabour))) return null;
+  return 4 + Math.max(0, Number(hoursSinceActiveLabour));
+}
+
 /**
  * Partograph alert: FHR <110 or >160, or cervix progress crosses action line.
  * Action line (simplified WHO-style): once active labour (≥4 cm), expect ~1 cm/hour.
@@ -102,10 +154,89 @@ export function partographAlert({
 }
 
 /** Default next ANC visit: +4 weeks, or sooner if high risk (+2 weeks). */
+/**
+ * Routine ANC default only. High-risk must NOT auto-book via this helper (REQ-1).
+ * Pass highRisk for backward-compatible callers — returns null so saveAncVisit can gate.
+ */
 export function defaultNextAncVisit(fromDate = new Date(), { highRisk = false } = {}) {
+  if (highRisk) return null;
   const d = fromDate instanceof Date ? new Date(fromDate) : new Date(`${String(fromDate).slice(0, 10)}T00:00:00.000Z`);
-  d.setUTCDate(d.getUTCDate() + (highRisk ? 14 : 28));
+  d.setUTCDate(d.getUTCDate() + 28);
   return d.toISOString().slice(0, 10);
+}
+
+/** Max days allowed for high-risk ANC follow-up interval (shorter than routine 28d). */
+export const ANC_HIGH_RISK_MAX_INTERVAL_DAYS = 14;
+
+/**
+ * REQ-1: high-risk visits require a structured care plan with a shorter interval.
+ * @returns {{ intervalDays: number, nextVisitDate: string, actions: string }}
+ */
+export function resolveHighRiskCarePlan({
+  fromDate = new Date(),
+  carePlanActions = null,
+  carePlanIntervalDays = null,
+  nextVisitDate = null,
+} = {}) {
+  const actions = String(carePlanActions || '').trim();
+  if (!actions) {
+    const err = new Error(
+      'High-risk ANC requires a care plan (actions) and a shorter follow-up interval before booking the next visit'
+    );
+    err.status = 400;
+    err.code = 'CARE_PLAN_REQUIRED';
+    throw err;
+  }
+
+  let intervalDays =
+    carePlanIntervalDays != null && carePlanIntervalDays !== ''
+      ? parseInt(carePlanIntervalDays, 10)
+      : null;
+
+  if (nextVisitDate && (intervalDays == null || Number.isNaN(intervalDays))) {
+    const from = new Date(`${String(fromDate).slice(0, 10)}T00:00:00.000Z`);
+    const to = new Date(`${String(nextVisitDate).slice(0, 10)}T00:00:00.000Z`);
+    intervalDays = Math.round((to - from) / 86400000);
+  }
+
+  if (intervalDays == null || Number.isNaN(intervalDays) || intervalDays < 1) {
+    const err = new Error(
+      `Care plan interval_days is required (1–${ANC_HIGH_RISK_MAX_INTERVAL_DAYS} days)`
+    );
+    err.status = 400;
+    err.code = 'CARE_PLAN_REQUIRED';
+    throw err;
+  }
+
+  if (intervalDays > ANC_HIGH_RISK_MAX_INTERVAL_DAYS) {
+    const err = new Error(
+      `High-risk follow-up must be within ${ANC_HIGH_RISK_MAX_INTERVAL_DAYS} days (got ${intervalDays}) — routine long-interval booking is blocked`
+    );
+    err.status = 400;
+    err.code = 'CARE_PLAN_INTERVAL';
+    throw err;
+  }
+
+  const base = fromDate instanceof Date ? new Date(fromDate) : new Date(`${String(fromDate).slice(0, 10)}T00:00:00.000Z`);
+  base.setUTCDate(base.getUTCDate() + intervalDays);
+  const computed = base.toISOString().slice(0, 10);
+  const next = nextVisitDate ? String(nextVisitDate).slice(0, 10) : computed;
+
+  // If an explicit date is provided, still enforce max interval from visit date
+  const fromIso = String(fromDate).slice(0, 10);
+  const fromMs = new Date(`${fromIso}T00:00:00.000Z`).getTime();
+  const nextMs = new Date(`${next}T00:00:00.000Z`).getTime();
+  const span = Math.round((nextMs - fromMs) / 86400000);
+  if (span > ANC_HIGH_RISK_MAX_INTERVAL_DAYS || span < 1) {
+    const err = new Error(
+      `High-risk next visit must be 1–${ANC_HIGH_RISK_MAX_INTERVAL_DAYS} days from this visit`
+    );
+    err.status = 400;
+    err.code = 'CARE_PLAN_INTERVAL';
+    throw err;
+  }
+
+  return { intervalDays, nextVisitDate: next, actions };
 }
 
 /** PNC schedule offsets from delivery date. */

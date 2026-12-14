@@ -13,7 +13,13 @@ import {
   listWorklist,
   listCatalogue,
   upsertCatalogueTest,
+  recordCriticalCommunication,
+  listCriticalCommunications,
 } from '../services/labService.js';
+import {
+  listStaffNotifications,
+  markNotificationRead,
+} from '../services/staffNotificationService.js';
 import {
   createPrescription,
   listToDispense,
@@ -290,6 +296,56 @@ export async function labSend(req, res) {
       req,
     });
     res.json(data);
+  } catch (err) {
+    const status = err.status || 400;
+    res.status(status).json({ error: err.message, code: err.code || undefined });
+  }
+}
+
+export async function labCriticalNotify(req, res) {
+  try {
+    const row = await recordCriticalCommunication(
+      { ...(req.body || {}), item_id: req.params.itemId || req.body?.item_id },
+      actorFrom(req),
+      req
+    );
+    res.status(201).json(row);
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message, code: err.code || undefined });
+  }
+}
+
+export async function labCriticalCommsList(req, res) {
+  try {
+    res.json(
+      await listCriticalCommunications({
+        orderId: req.query.order_id || req.params.id || null,
+        itemId: req.query.item_id || null,
+        resultId: req.query.result_id || null,
+      })
+    );
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function myNotifications(req, res) {
+  try {
+    res.json(
+      await listStaffNotifications({
+        userId: req.user?.id,
+        unreadOnly: req.query.all !== '1',
+        limit: req.query.limit,
+      })
+    );
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function markMyNotificationRead(req, res) {
+  try {
+    res.json(await markNotificationRead(req.params.id, req.user?.id));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
