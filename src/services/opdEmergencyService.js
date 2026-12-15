@@ -23,6 +23,20 @@ async function safeCreateEncounter(args) {
   }
 }
 
+/** REQ-130: map free-text / explicit value → driver-visible condition category. */
+export function normalizeConditionCategory(raw) {
+  const key = String(raw || '')
+    .toLowerCase()
+    .trim();
+  if (!key) return 'other';
+  if (['trauma', 'obstetric', 'medical', 'pediatric', 'other'].includes(key)) return key;
+  if (/traum|injur|fractur|wound|bleed|accident|rta|mvc/.test(key)) return 'trauma';
+  if (/pregnan|obstet|labour|labor|deliver|pp?h|eclampsia|gyna?e/.test(key)) return 'obstetric';
+  if (/paed|pediatr|infant|neonat|child|baby/.test(key)) return 'pediatric';
+  if (/chest|cardiac|stroke|seiz|feve|breath|asthma|diabet|medical|pain/.test(key)) return 'medical';
+  return 'other';
+}
+
 /**
  * Request ICU transfer from an OPD encounter.
  */
@@ -119,6 +133,10 @@ export async function requestAmbulanceFromOpd(visitId, body = {}, actor = {}, re
       ? 'High'
       : 'High';
 
+  const conditionCategory = normalizeConditionCategory(
+    body.condition_category || body.patient_condition || visit.chief_complaint
+  );
+
   const insertPayload = {
     patient_id: patientId,
     from_address: fromAddress,
@@ -131,13 +149,20 @@ export async function requestAmbulanceFromOpd(visitId, body = {}, actor = {}, re
     patient_condition: body.patient_condition
       ? String(body.patient_condition).trim()
       : visit.chief_complaint || null,
+    condition_category: conditionCategory,
   };
 
   let { data, error } = await supabase.from('ambulance_requests').insert(insertPayload).select('*').single();
-  if (error && /pickup_landmark|contact_phone|patient_condition|column .* does not exist/i.test(error.message || '')) {
+  if (
+    error &&
+    /pickup_landmark|contact_phone|patient_condition|condition_category|column .* does not exist/i.test(
+      error.message || ''
+    )
+  ) {
     delete insertPayload.pickup_landmark;
     delete insertPayload.contact_phone;
     delete insertPayload.patient_condition;
+    delete insertPayload.condition_category;
     ({ data, error } = await supabase.from('ambulance_requests').insert(insertPayload).select('*').single());
   }
   if (error && /notes/i.test(error.message || '')) {

@@ -240,6 +240,22 @@ export async function receiptPdf(req, res) {
       .select('full_name, mrn')
       .eq('id', inv?.patient_id)
       .single();
+
+    // REQ-38: neutralize HIV-sensitive charge labels on printed receipts for non-HIV viewers
+    const hivOk = canAccessHiv(req);
+    const { data: lines } = inv?.id
+      ? await supabase
+          .from('invoice_lines')
+          .select('description, name, code, item_code, amount, quantity')
+          .eq('invoice_id', inv.id)
+      : { data: [] };
+    const lineTexts = (lines || []).map((raw) => {
+      const row = maskChargeRow(raw, hivOk);
+      const label = row.description || row.name || 'Charge';
+      const amt = row.amount != null ? row.amount : '';
+      return `• ${label}${amt !== '' ? ` — ${amt}` : ''}`;
+    });
+
     const buf = await buildPdfBuffer('Payment Receipt', [
       {
         heading: pay.receipt_no,
@@ -250,6 +266,7 @@ export async function receiptPdf(req, res) {
           `Amount: ${pay.amount}`,
           `Method: ${pay.method}`,
           `Paid at: ${pay.paid_at}`,
+          ...(lineTexts.length ? ['', 'Items:', ...lineTexts] : []),
         ],
       },
     ]);

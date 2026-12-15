@@ -26,6 +26,8 @@ import {
   daysLate,
   fpResupplyDate,
   pncDangerUrgent,
+  pncChecklistUrgent,
+  summarizePncChecklists,
   addDays,
 } from './mchRules.js';
 import { isAncVisitDefaulter, normalizeCallOutcome } from './defaulterRules.js';
@@ -1358,8 +1360,22 @@ export async function listPncDue({ includeMissed = true } = {}) {
 export async function savePncVisit(body = {}, actor = {}, req = null) {
   if (!body.mother_id) throw new Error('mother_id is required');
   const visitDate = body.visit_date || todayStr();
-  const danger = body.danger_signs || null;
-  const urgent = Boolean(body.is_urgent) || pncDangerUrgent(danger);
+  const motherChecklist =
+    body.mother_danger_checklist && typeof body.mother_danger_checklist === 'object'
+      ? body.mother_danger_checklist
+      : {};
+  const newbornChecklist =
+    body.newborn_danger_checklist && typeof body.newborn_danger_checklist === 'object'
+      ? body.newborn_danger_checklist
+      : {};
+  const danger =
+    summarizePncChecklists(motherChecklist, newbornChecklist, body.danger_signs || '') ||
+    body.danger_signs ||
+    null;
+  const urgent =
+    Boolean(body.is_urgent) ||
+    pncChecklistUrgent(motherChecklist, newbornChecklist) ||
+    pncDangerUrgent(danger);
 
   const payload = {
     mother_id: body.mother_id,
@@ -1382,6 +1398,8 @@ export async function savePncVisit(body = {}, actor = {}, req = null) {
     cord_status: body.cord_status || null,
     jaundice: body.jaundice || null,
     danger_signs: danger,
+    mother_danger_checklist: motherChecklist,
+    newborn_danger_checklist: newbornChecklist,
     is_urgent: urgent,
     mother_status: body.mother_status || null,
     baby_status: body.baby_status || null,
@@ -1391,9 +1409,19 @@ export async function savePncVisit(body = {}, actor = {}, req = null) {
   };
 
   let { data: visit, error } = await supabase.from('pnc_visits').insert(payload).select('*').single();
-  if (error && /wound_check|column .* does not exist/i.test(error.message || '')) {
-    const { wound_check: _w, ...withoutWound } = payload;
-    ({ data: visit, error } = await supabase.from('pnc_visits').insert(withoutWound).select('*').single());
+  if (
+    error &&
+    /mother_danger_checklist|newborn_danger_checklist|wound_check|column .* does not exist/i.test(
+      error.message || ''
+    )
+  ) {
+    const {
+      wound_check: _w,
+      mother_danger_checklist: _m,
+      newborn_danger_checklist: _n,
+      ...legacy
+    } = payload;
+    ({ data: visit, error } = await supabase.from('pnc_visits').insert(legacy).select('*').single());
   }
   if (error) throw error;
 
@@ -1554,6 +1582,34 @@ export async function savePncVisit(body = {}, actor = {}, req = null) {
 // Immunization
 // =============================================================================
 
+/**
+ * REQ-17: when marking a birth dose given, pull FEFO batch from pharmacy stock.
+ * If stock exists → write batch_no (+ deduct). If no stock → explicit UNKNOWN (never silent omit).
+ */
+async function resolveBirthDoseBatch({ medicineId, cardDoseId, actor, req, manualBatch = null }) {
+  if (manualBatch) return { batchNo: String(manualBatch).trim(), stockMovementId: null };
+  if (!medicineId) return { batchNo: 'UNKNOWN', stockMovementId: null };
+  try {
+    const stock = await dispenseFefo({
+      medicineId,
+      quantity: 1,
+      referenceType: 'immunization',
+      referenceId: cardDoseId || null,
+      actor,
+      req,
+    });
+    return {
+      batchNo: stock.allocations?.[0]?.batch_no || 'UNKNOWN',
+      stockMovementId: stock.movements?.[0]?.id || null,
+    };
+  } catch (err) {
+    if (err?.code === 'INSUFFICIENT_STOCK' || /Insufficient non-expired stock/i.test(err?.message || '')) {
+      return { batchNo: 'UNKNOWN', stockMovementId: null };
+    }
+    throw err;
+  }
+}
+
 export async function createImmunizationCardForChild(patientId, dob, actor = {}, req = null, opts = {}) {
   const { data: schedule, error } = await supabase
     .from('immunization_schedule')
@@ -1566,12 +1622,12 @@ export async function createImmunizationCardForChild(patientId, dob, actor = {},
     const due = addDays(dob, s.age_days);
     let status = immunizationDoseStatus({ dueDate: due });
     let givenAt = null;
+    let batchNo = null;
+    let stockMovementId = null;
     // Birth doses optionally marked given at delivery
-    if (s.age_days === 0 && s.vaccine_code === 'BCG' && opts.bcgGiven) {
-      status = 'given';
-      givenAt = dob;
-    }
-    if (s.age_days === 0 && s.vaccine_code === 'OPV' && s.dose_no === 1 && opts.opv0Given) {
+    const markBcg = s.age_days === 0 && s.vaccine_code === 'BCG' && opts.bcgGiven;
+    const markOpv0 = s.age_days === 0 && s.vaccine_code === 'OPV' && s.dose_no === 1 && opts.opv0Given;
+    if (markBcg || markOpv0) {
       status = 'given';
       givenAt = dob;
     }
@@ -1593,7 +1649,33 @@ export async function createImmunizationCardForChild(patientId, dob, actor = {},
       )
       .select('*')
       .single();
-    if (!dErr && dose) card.push({ ...dose, vaccine_name: s.vaccine_name });
+    if (dErr || !dose) continue;
+
+    let finalDose = dose;
+    if (markBcg || markOpv0) {
+      const resolved = await resolveBirthDoseBatch({
+        medicineId: s.medicine_id || dose.medicine_id,
+        cardDoseId: dose.id,
+        actor,
+        req,
+        manualBatch: opts.batchNo || null,
+      });
+      batchNo = resolved.batchNo;
+      stockMovementId = resolved.stockMovementId;
+      const { data: updated } = await supabase
+        .from('immunization_card_doses')
+        .update({
+          batch_no: batchNo,
+          stock_movement_id: stockMovementId,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', dose.id)
+        .select('*')
+        .single();
+      if (updated) finalDose = updated;
+      else finalDose = { ...dose, batch_no: batchNo, stock_movement_id: stockMovementId };
+    }
+    card.push({ ...finalDose, vaccine_name: s.vaccine_name });
   }
   return card;
 }

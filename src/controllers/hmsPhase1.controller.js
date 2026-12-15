@@ -255,6 +255,52 @@ export async function patientsMerge(req, res) {
   return mergePatients(req, res);
 }
 
+/** REQ-49: list / assign duplicate merge cases */
+export async function patientsMergeCasesList(req, res) {
+  try {
+    const { listMergeCases } = await import('../services/duplicateMergeService.js');
+    const mine = req.query.mine === '1' || req.query.mine === 'true';
+    const rows = await listMergeCases({
+      mineOnly: mine,
+      userId: req.user?.id,
+      assignedTo: req.query.assigned_to || null,
+      status: req.query.status || 'open',
+    });
+    res.json(rows);
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
+}
+
+export async function patientsMergeCasesCreate(req, res) {
+  try {
+    const { createMergeCase } = await import('../services/duplicateMergeService.js');
+    const row = await createMergeCase(req.body || {}, actorFrom(req), req);
+    res.status(201).json(row);
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
+}
+
+export async function patientsMergeCasesUpdate(req, res) {
+  try {
+    const { updateMergeCase } = await import('../services/duplicateMergeService.js');
+    const row = await updateMergeCase(req.params.id, req.body || {}, actorFrom(req), req);
+    res.json(row);
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
+}
+
+export async function patientsRecordsOfficers(req, res) {
+  try {
+    const { listRecordsOfficers } = await import('../services/duplicateMergeService.js');
+    res.json(await listRecordsOfficers());
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
 export async function patientsTimeline(req, res) {
   try {
     const flags = normalizeFlags(req.profile || {});

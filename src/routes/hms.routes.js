@@ -221,6 +221,10 @@ router.post('/patients/check-duplicates', requirePortal('patients', { minLevel: 
 router.post('/patients/register', requirePortal('patients', { minLevel: 'edit' }), p1.patientsRegister);
 router.get('/patients/export.xlsx', requirePortal('patients'), requireExportPermission(), p1.patientsExportXlsx);
 router.get('/patients/export.pdf', requirePortal('patients'), requireExportPermission(), p1.patientsExportPdf);
+router.get('/patients/records-officers', requirePortal('patients'), p1.patientsRecordsOfficers);
+router.get('/patients/merge-cases', requirePortal('patients'), p1.patientsMergeCasesList);
+router.post('/patients/merge-cases', requirePortal('patients', { minLevel: 'edit' }), p1.patientsMergeCasesCreate);
+router.patch('/patients/merge-cases/:id', requirePortal('patients', { minLevel: 'edit' }), p1.patientsMergeCasesUpdate);
 router.post('/patients/merge', requirePortal('patients', { minLevel: 'full' }), p1.patientsMerge);
 router.get('/patients/:id', requirePortal('patients'), p1.patientsGet);
 router.patch('/patients/:id', requirePortal('patients', { minLevel: 'edit' }), p1.patientsUpdate);

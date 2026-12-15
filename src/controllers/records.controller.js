@@ -336,6 +336,17 @@ export async function mergePatients(req, res) {
       req,
     });
 
+    try {
+      const { markCasesMergedForPatients } = await import('../services/duplicateMergeService.js');
+      await markCasesMergedForPatients(survivor_id, duplicate_id, {
+        id: req.user?.id,
+        email: req.user?.email,
+        role: req.role,
+      }, req);
+    } catch {
+      /* optional until migration */
+    }
+
     res.json({
       message: 'Patients merged',
       survivor,

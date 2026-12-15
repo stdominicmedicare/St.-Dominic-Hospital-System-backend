@@ -117,7 +117,7 @@ export async function getDashboard(req, res) {
     todayStart.setHours(0, 0, 0, 0);
 
     const JOB_SELECT =
-      'id, patient_id, from_address, to_address, priority, status, requested_at, notes, pickup_landmark, contact_phone, patient_condition';
+      'id, patient_id, from_address, to_address, priority, status, requested_at, notes, pickup_landmark, contact_phone, patient_condition, condition_category';
     const JOB_SELECT_LEGACY = 'id, patient_id, from_address, to_address, priority, status, requested_at, notes';
 
     let pendingRequests;
@@ -219,11 +219,42 @@ export async function getDashboard(req, res) {
       (completedPatients || []).forEach((p) => { patientMap[p.id] = p; });
     }
 
+    // REQ-130: driver payload — name, pick-up, condition category (+ destination for nav only)
+    const { normalizeConditionCategory } = await import('../services/opdEmergencyService.js');
+    const shapeDriverJob = (r, source) => {
+      const category =
+        r.condition_category ||
+        normalizeConditionCategory(r.patient_condition) ||
+        'other';
+      const patient = patientMap[r.patient_id]
+        ? { id: patientMap[r.patient_id].id, full_name: patientMap[r.patient_id].full_name }
+        : null;
+      return {
+        id: r.id,
+        patient_id: r.patient_id,
+        from_address: r.from_address,
+        to_address: r.to_address,
+        pickup_landmark: r.pickup_landmark || null,
+        condition_category: category,
+        priority: r.priority,
+        status: r.status,
+        requested_at: r.requested_at,
+        completed_at: r.completed_at || null,
+        trip_notes: r.trip_notes || null,
+        _source: source,
+        patient,
+        // Explicitly omit clinical narrative / contact phone from driver view
+        patient_condition: undefined,
+        contact_phone: undefined,
+        notes: undefined,
+      };
+    };
+
     const tripRequests = [
-      ...(assignedToMe || []).map((r) => ({ ...r, _source: 'assigned', patient: patientMap[r.patient_id] || null })),
-      ...(pendingRequests || []).filter(
-        (p) => !(assignedToMe || []).some((a) => a.id === p.id)
-      ).map((r) => ({ ...r, _source: 'pending', patient: patientMap[r.patient_id] || null })),
+      ...(assignedToMe || []).map((r) => shapeDriverJob(r, 'assigned')),
+      ...(pendingRequests || [])
+        .filter((p) => !(assignedToMe || []).some((a) => a.id === p.id))
+        .map((r) => shapeDriverJob(r, 'pending')),
     ].sort((a, b) => {
       // Keep urgency ordering for pending; assigned first by recency within same priority
       const pa = priorityRank[a.priority] ?? 9;
@@ -233,7 +264,7 @@ export async function getDashboard(req, res) {
       return new Date(a.requested_at) - new Date(b.requested_at);
     });
 
-    const tripHistory = (completedByMe || []).map((r) => ({ ...r, patient: patientMap[r.patient_id] || null }));
+    const tripHistory = (completedByMe || []).map((r) => shapeDriverJob(r, 'history'));
 
     res.json({
       ambulance: ambulance || null,

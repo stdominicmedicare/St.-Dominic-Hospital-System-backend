@@ -411,10 +411,18 @@ export async function enterResult({
  * Verify requires can_verify_lab (enforced by route middleware).
  * Locks result; order moves to verified when all items verified.
  */
+function isViralLoadLabTest(test) {
+  if (!test) return false;
+  const code = String(test.code || '').toUpperCase();
+  const name = String(test.name || '');
+  if (/^(HIV[-_]?VL|VL[-_]?HIV|VIRAL[-_]?LOAD)$/i.test(code)) return true;
+  return /\bviral\s*load\b|\bHIV\b.*\bVL\b|\bVL\b.*\bHIV\b/i.test(name);
+}
+
 export async function verifyResult({ itemId, actor = {}, req = null }) {
   const { data: item } = await supabase
     .from('lab_order_items')
-    .select('*, order:lab_orders(*), result:lab_results(*)')
+    .select('*, order:lab_orders(*), result:lab_results(*), test:lab_tests(*)')
     .eq('id', itemId)
     .single();
   if (!item) throw new Error('Lab item not found');
@@ -478,6 +486,44 @@ export async function verifyResult({ itemId, actor = {}, req = null }) {
         verification_status: 'verified',
       },
     });
+  }
+
+  // REQ-146: lab-originated unsuppressed VL → alert HIV team
+  if (item.order?.patient_id && isViralLoadLabTest(item.test)) {
+    const vlNum = Number(result.value);
+    if (!Number.isNaN(vlNum) && vlNum >= 1000) {
+      try {
+        const { notifyHivTeamUnsuppressedVl } = await import('./hivService.js');
+        const { data: enr } = await supabase
+          .from('hiv_enrollments')
+          .select('id')
+          .eq('patient_id', item.order.patient_id)
+          .eq('status', 'active')
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (enr?.id) {
+          await supabase
+            .from('hiv_enrollments')
+            .update({
+              last_viral_load: vlNum,
+              last_vl_date: new Date().toISOString().slice(0, 10),
+              vl_unsuppressed: true,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', enr.id);
+        }
+        await notifyHivTeamUnsuppressedVl({
+          patientId: item.order.patient_id,
+          viralLoad: vlNum,
+          source: 'lab',
+          resultId: result.id,
+          enrollmentId: enr?.id || null,
+        });
+      } catch {
+        /* soft-fail: HIV notify is best-effort */
+      }
+    }
   }
 
   return result;

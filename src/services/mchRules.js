@@ -309,3 +309,42 @@ export function pncDangerUrgent(dangerSigns) {
   const t = String(dangerSigns).toLowerCase();
   return /bleed|fever|seiz|convuls|breath|unconscious|cord|jaundice|refus/.test(t);
 }
+
+/** REQ-59: structured mother / newborn danger checklists → urgency. */
+export const PNC_MOTHER_DANGER_KEYS = [
+  { key: 'heavy_bleeding', label: 'Heavy bleeding', urgent: true },
+  { key: 'fever', label: 'Fever', urgent: true },
+  { key: 'severe_headache', label: 'Severe headache / visual disturbance', urgent: true },
+  { key: 'seizure', label: 'Seizure / convulsions', urgent: true },
+  { key: 'foul_discharge', label: 'Foul-smelling discharge', urgent: true },
+  { key: 'breast_pain', label: 'Breast pain / mastitis', urgent: false },
+  { key: 'wound_infection', label: 'Wound infection', urgent: true },
+  { key: 'mood_crisis', label: 'Severe mood crisis / suicidal thoughts', urgent: true },
+];
+
+export const PNC_NEWBORN_DANGER_KEYS = [
+  { key: 'poor_feeding', label: 'Poor / refused feeding', urgent: true },
+  { key: 'fever_or_cold', label: 'Fever or feels cold', urgent: true },
+  { key: 'fast_breathing', label: 'Fast / difficult breathing', urgent: true },
+  { key: 'convulsions', label: 'Convulsions', urgent: true },
+  { key: 'jaundice', label: 'Jaundice (yellow eyes/skin)', urgent: true },
+  { key: 'cord_infection', label: 'Cord redness / pus', urgent: true },
+  { key: 'lethargy', label: 'Lethargy / unconscious', urgent: true },
+  { key: 'diarrhoea', label: 'Diarrhoea / vomiting', urgent: false },
+];
+
+export function pncChecklistUrgent(motherChecklist = {}, newbornChecklist = {}) {
+  const motherHit = PNC_MOTHER_DANGER_KEYS.some((k) => k.urgent && motherChecklist?.[k.key]);
+  const babyHit = PNC_NEWBORN_DANGER_KEYS.some((k) => k.urgent && newbornChecklist?.[k.key]);
+  return motherHit || babyHit;
+}
+
+export function summarizePncChecklists(motherChecklist = {}, newbornChecklist = {}, extraNotes = '') {
+  const mother = PNC_MOTHER_DANGER_KEYS.filter((k) => motherChecklist?.[k.key]).map((k) => k.label);
+  const baby = PNC_NEWBORN_DANGER_KEYS.filter((k) => newbornChecklist?.[k.key]).map((k) => k.label);
+  const parts = [];
+  if (mother.length) parts.push(`Mother: ${mother.join(', ')}`);
+  if (baby.length) parts.push(`Newborn: ${baby.join(', ')}`);
+  if (extraNotes && String(extraNotes).trim()) parts.push(String(extraNotes).trim());
+  return parts.join(' · ') || null;
+}

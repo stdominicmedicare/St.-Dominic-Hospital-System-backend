@@ -3,6 +3,13 @@
  */
 import { supabase } from '../config/supabase.js';
 import { writeAuditLog } from '../services/auditService.js';
+import { appointmentClinicLabel, isHivSensitiveLabel } from '../utils/hivPrivacy.js';
+
+function neutralSpecialty(specialty) {
+  if (!specialty) return specialty;
+  if (isHivSensitiveLabel(specialty)) return 'Special clinic';
+  return specialty;
+}
 
 export async function getDoctors(req, res) {
   try {
@@ -14,7 +21,8 @@ export async function getDoctors(req, res) {
       .order('full_name');
 
     if (error) return res.status(500).json({ error: error.message });
-    res.json(data || []);
+    // REQ-38: patient-visible specialty labels stay neutral for HIV/ART/HTS
+    res.json((data || []).map((d) => ({ ...d, specialty: neutralSpecialty(d.specialty) })));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -23,11 +31,18 @@ export async function getDoctors(req, res) {
 export async function getAppointments(req, res) {
   try {
     const patientId = req.user.id;
-    const { data: rows, error } = await supabase
+    let { data: rows, error } = await supabase
       .from('appointments')
-      .select('id, scheduled_at, status, notes, created_at, doctor_id')
+      .select('id, scheduled_at, status, notes, created_at, doctor_id, clinic')
       .eq('patient_id', patientId)
       .order('scheduled_at', { ascending: false });
+    if (error && /clinic|column .* does not exist/i.test(error.message || '')) {
+      ({ data: rows, error } = await supabase
+        .from('appointments')
+        .select('id, scheduled_at, status, notes, created_at, doctor_id')
+        .eq('patient_id', patientId)
+        .order('scheduled_at', { ascending: false }));
+    }
 
     if (error) return res.status(500).json({ error: error.message });
     const doctorIds = [...new Set((rows || []).map((r) => r.doctor_id).filter(Boolean))];
@@ -36,10 +51,14 @@ export async function getAppointments(req, res) {
         ? await supabase.from('profiles').select('id, full_name, specialty').in('id', doctorIds)
         : { data: [] };
     const doctorMap = Object.fromEntries((doctors.data || []).map((d) => [d.id, d]));
-    const data = (rows || []).map((r) => ({
-      ...r,
-      doctor: doctorMap[r.doctor_id] || null,
-    }));
+    const data = (rows || []).map((r) => {
+      const doc = doctorMap[r.doctor_id] || null;
+      return {
+        ...r,
+        clinic_label: appointmentClinicLabel(r.clinic),
+        doctor: doc ? { ...doc, specialty: neutralSpecialty(doc.specialty) } : null,
+      };
+    });
     res.json(data);
   } catch (err) {
     res.status(500).json({ error: err.message });

@@ -13,9 +13,11 @@ import {
   isUnsuppressed,
   maskHivClient,
   nextViralLoadDue,
+  assessViralLoadSchedule,
   isoDate,
   addMonths,
 } from './hivRules.js';
+import { createStaffNotification } from './staffNotificationService.js';
 
 function actorMeta(actor = {}) {
   return {
@@ -477,30 +479,60 @@ export async function recordViralLoad(body = {}, actor = {}, req = null) {
   const resultDate = body.result_date || isoDate(new Date());
   const unsuppressed = isUnsuppressed(vl);
 
+  // REQ-28: warn / require confirm when recording VL before scheduled due date
+  const schedule = assessViralLoadSchedule({ nextVlDue: enr.next_vl_due, today: resultDate });
+  if (vl != null && schedule.offSchedule && !body.confirm_off_schedule) {
+    const err = new Error(
+      `Viral load is off-schedule (next due ${enr.next_vl_due}, ~${schedule.daysEarly} days early). Confirm with a reason to proceed.`
+    );
+    err.status = 409;
+    err.code = 'VL_OFF_SCHEDULE';
+    err.meta = {
+      next_vl_due: enr.next_vl_due,
+      days_early: schedule.daysEarly,
+      require_confirm: true,
+    };
+    throw err;
+  }
+  const offSchedule = Boolean(vl != null && schedule.offSchedule && body.confirm_off_schedule);
+  const offScheduleReason = offSchedule
+    ? String(body.off_schedule_reason || body.notes || '').trim() || 'Confirmed off-schedule'
+    : null;
+  if (offSchedule && !String(body.off_schedule_reason || '').trim() && !String(body.notes || '').trim()) {
+    const err = new Error('off_schedule_reason is required when confirming an off-schedule viral load');
+    err.status = 400;
+    err.code = 'VL_OFF_SCHEDULE_REASON';
+    throw err;
+  }
+
   const encounter = await createEncounter({
     patientId: enr.patient_id,
     module: 'hiv',
     staffId: actor.id || null,
     status: 'done',
-    metadata: { kind: 'viral_load', unsuppressed },
+    metadata: { kind: 'viral_load', unsuppressed, off_schedule: offSchedule },
     sourceTable: 'hiv_lab_results',
   });
 
-  const { data, error } = await supabase
-    .from('hiv_lab_results')
-    .insert({
-      enrollment_id: enr.id,
-      result_date: resultDate,
-      viral_load: vl,
-      cd4,
-      test_type: body.test_type || (vl != null ? 'viral_load' : 'cd4'),
-      unsuppressed,
-      notes: body.notes || (unsuppressed ? 'Unsuppressed — adherence counselling required' : null),
-      created_by: actor.id || null,
-      encounter_id: encounter.id,
-    })
-    .select('*')
-    .single();
+  const insertRow = {
+    enrollment_id: enr.id,
+    result_date: resultDate,
+    viral_load: vl,
+    cd4,
+    test_type: body.test_type || (vl != null ? 'viral_load' : 'cd4'),
+    unsuppressed,
+    notes: body.notes || (unsuppressed ? 'Unsuppressed — adherence counselling required' : null),
+    off_schedule: offSchedule,
+    off_schedule_reason: offScheduleReason,
+    created_by: actor.id || null,
+    encounter_id: encounter.id,
+  };
+
+  let { data, error } = await supabase.from('hiv_lab_results').insert(insertRow).select('*').single();
+  if (error && /off_schedule|column .* does not exist/i.test(error.message || '')) {
+    const { off_schedule: _o, off_schedule_reason: _r, ...legacy } = insertRow;
+    ({ data, error } = await supabase.from('hiv_lab_results').insert(legacy).select('*').single());
+  }
   if (error) throw error;
   await supabase.from('encounters').update({ source_id: data.id }).eq('id', encounter.id);
 
@@ -522,6 +554,16 @@ export async function recordViralLoad(body = {}, actor = {}, req = null) {
 
   await charge(vl != null ? 'HIV-VL' : 'HIV-CD4', enr.patient_id, actor, req, { lab_id: data.id });
 
+  if (unsuppressed) {
+    await notifyHivTeamUnsuppressedVl({
+      patientId: enr.patient_id,
+      viralLoad: vl,
+      source: 'hiv_manual',
+      resultId: data.id,
+      enrollmentId: enr.id,
+    });
+  }
+
   await writeAuditLog({
     ...actorMeta(actor),
     action: 'create',
@@ -529,11 +571,51 @@ export async function recordViralLoad(body = {}, actor = {}, req = null) {
     resourceId: data.id,
     patientId: enr.patient_id,
     module: 'hiv',
-    after: { viral_load: vl, cd4, unsuppressed },
+    after: { viral_load: vl, cd4, unsuppressed, off_schedule: offSchedule },
     req,
   });
 
-  return { ...data, next_vl_due: nextVl, unsuppressed };
+  return {
+    ...data,
+    next_vl_due: nextVl,
+    unsuppressed,
+    off_schedule: offSchedule,
+    schedule_warning: schedule.offSchedule
+      ? { next_vl_due: enr.next_vl_due, days_early: schedule.daysEarly }
+      : null,
+  };
+}
+
+/** REQ-146: notify staff with can_access_hiv when VL is unsuppressed. */
+export async function notifyHivTeamUnsuppressedVl({
+  patientId,
+  viralLoad,
+  source = 'lab',
+  resultId = null,
+  enrollmentId = null,
+} = {}) {
+  if (!patientId || !isUnsuppressed(viralLoad)) return [];
+  const { data: team } = await supabase
+    .from('profiles')
+    .select('id')
+    .eq('can_access_hiv', true)
+    .eq('is_active', true)
+    .neq('role', 'Patient');
+  const notifications = [];
+  for (const u of team || []) {
+    const n = await createStaffNotification({
+      userId: u.id,
+      type: 'vl_unsuppressed',
+      title: 'Unsuppressed viral load',
+      body: `Patient has unsuppressed VL (${viralLoad} copies/ml) via ${source}.`,
+      resourceType: source === 'lab' ? 'lab_result' : 'hiv_lab_result',
+      resourceId: resultId,
+      patientId,
+      meta: { viral_load: viralLoad, source, enrollment_id: enrollmentId },
+    });
+    if (n) notifications.push(n);
+  }
+  return notifications;
 }
 
 // ---------- Refills → Pharmacy ----------

@@ -296,3 +296,81 @@ export async function confirmIcuAdmissionSide({
 
   return { ...data, both_confirmed: both };
 }
+
+/**
+ * REQ-180: gate discharge / bed transfer / charge-finalizing mutations.
+ * Both nurse_confirmed_at + admin_confirmed_at required unless override_reason provided (audited).
+ */
+export async function assertIcuDualConfirmed({
+  admissionRecordId,
+  action = 'discharge',
+  overrideReason = null,
+  actor = {},
+  req = null,
+} = {}) {
+  const { data: rec, error } = await supabase
+    .from('icu_admission_records')
+    .select(
+      'id, patient_id, nurse_confirmed_at, admin_confirmed_at, discharge_override_reason, discharge_override_by, discharge_override_at'
+    )
+    .eq('id', admissionRecordId)
+    .maybeSingle();
+  if (error && /nurse_confirmed|admin_confirmed|column .* does not exist/i.test(error.message || '')) {
+    return { both_confirmed: true, skipped: true, record: null };
+  }
+  if (error) throw error;
+  if (!rec) {
+    const err = new Error('ICU admission not found');
+    err.status = 404;
+    throw err;
+  }
+
+  const both = Boolean(rec.nurse_confirmed_at) && Boolean(rec.admin_confirmed_at);
+  if (both) return { both_confirmed: true, record: rec };
+
+  const reason = overrideReason ? String(overrideReason).trim() : '';
+  if (!reason) {
+    const err = new Error(
+      `ICU ${action} requires nurse and admin confirmation (or an audited override_reason)`
+    );
+    err.status = 409;
+    err.code = 'ICU_DUAL_CONFIRM_REQUIRED';
+    err.meta = {
+      nurse_confirmed: Boolean(rec.nurse_confirmed_at),
+      admin_confirmed: Boolean(rec.admin_confirmed_at),
+    };
+    throw err;
+  }
+
+  const now = new Date().toISOString();
+  const { data: updated } = await supabase
+    .from('icu_admission_records')
+    .update({
+      discharge_override_reason: reason,
+      discharge_override_by: actor.id || null,
+      discharge_override_at: now,
+      updated_at: now,
+    })
+    .eq('id', admissionRecordId)
+    .select('*')
+    .maybeSingle();
+
+  await writeAuditLog({
+    actorId: actor.id,
+    actorEmail: actor.email,
+    actorRole: actor.role,
+    action: `icu_${action}_override`,
+    resourceType: 'icu_admission_record',
+    resourceId: admissionRecordId,
+    patientId: rec.patient_id,
+    module: 'icu',
+    after: {
+      override_reason: reason,
+      nurse_confirmed: Boolean(rec.nurse_confirmed_at),
+      admin_confirmed: Boolean(rec.admin_confirmed_at),
+    },
+    req,
+  });
+
+  return { both_confirmed: false, overridden: true, record: updated || rec };
+}

@@ -18,7 +18,11 @@ function actorFrom(req) {
 
 function handle(err, res) {
   const status = err.status || 400;
-  return res.status(status).json({ error: err.message, code: err.code || undefined });
+  return res.status(status).json({
+    error: err.message,
+    code: err.code || undefined,
+    meta: err.meta || undefined,
+  });
 }
 
 function showNames(req) {

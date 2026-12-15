@@ -100,10 +100,42 @@ export async function getDashboard(req, res) {
 export async function updateBedStatus(req, res) {
   try {
     const { id } = req.params;
-    const { status } = req.body;
+    const { status, override_reason } = req.body;
     const allowed = ['available', 'occupied', 'reserved', 'maintenance'];
     if (!allowed.includes(status)) {
       return res.status(400).json({ error: 'status must be one of: available, occupied, reserved, maintenance' });
+    }
+
+    const { data: bedBefore } = await supabase
+      .from('icu_beds')
+      .select('id, admission_id, current_patient_id, status')
+      .eq('id', id)
+      .maybeSingle();
+
+    // REQ-180: freeing an occupied bed with an open admission requires dual confirm
+    if (
+      bedBefore?.admission_id &&
+      (status === 'available' || status === 'maintenance' || status === 'reserved')
+    ) {
+      try {
+        const { assertIcuDualConfirmed } = await import('../services/icuClinicalService.js');
+        await assertIcuDualConfirmed({
+          admissionRecordId: bedBefore.admission_id,
+          action: 'bed_status',
+          overrideReason: override_reason,
+          actor: { id: req.user?.id, email: req.user?.email, role: req.role },
+          req,
+        });
+      } catch (gateErr) {
+        if (gateErr.status === 409 || gateErr.code === 'ICU_DUAL_CONFIRM_REQUIRED') {
+          return res.status(409).json({
+            error: gateErr.message,
+            code: gateErr.code,
+            meta: gateErr.meta,
+          });
+        }
+        throw gateErr;
+      }
     }
 
     const updates = { status, updated_at: new Date().toISOString() };
@@ -463,11 +495,20 @@ export async function getIncomingPatients(req, res) {
 /** Get active ICU patients (occupied beds + admission record) for monitoring list. */
 export async function getActivePatients(req, res) {
   try {
-    const { data: records } = await supabase
+    let { data: records, error: recErr } = await supabase
       .from('icu_admission_records')
-      .select('id, patient_id, bed_id, admission_time')
+      .select(
+        'id, patient_id, bed_id, admission_time, nurse_confirmed_at, admin_confirmed_at, nurse_confirmed_by, admin_confirmed_by'
+      )
       .is('discharge_time', null)
       .order('admission_time', { ascending: false });
+    if (recErr && /nurse_confirmed|admin_confirmed|column .* does not exist/i.test(recErr.message || '')) {
+      ({ data: records } = await supabase
+        .from('icu_admission_records')
+        .select('id, patient_id, bed_id, admission_time')
+        .is('discharge_time', null)
+        .order('admission_time', { ascending: false }));
+    }
 
     if (!records?.length) return res.json([]);
 
@@ -617,15 +658,36 @@ export async function recordHandover(req, res) {
 export async function dischargePatient(req, res) {
   try {
     const { id } = req.params;
-    const { discharge_reason, final_status, handover } = req.body;
+    const { discharge_reason, final_status, handover, override_reason } = req.body;
 
     const { data: record, error: fetchErr } = await supabase
       .from('icu_admission_records')
-      .select('id, patient_id, bed_id')
+      .select('id, patient_id, bed_id, nurse_confirmed_at, admin_confirmed_at')
       .eq('id', id)
       .is('discharge_time', null)
       .single();
     if (fetchErr || !record) return res.status(404).json({ error: 'Admission record not found or already discharged' });
+
+    // REQ-180: dual nurse+admin confirm (or audited override) before discharge frees bed
+    try {
+      const { assertIcuDualConfirmed } = await import('../services/icuClinicalService.js');
+      await assertIcuDualConfirmed({
+        admissionRecordId: id,
+        action: 'discharge',
+        overrideReason: override_reason,
+        actor: { id: req.user?.id, email: req.user?.email, role: req.role },
+        req,
+      });
+    } catch (gateErr) {
+      if (gateErr.status === 409 || gateErr.code === 'ICU_DUAL_CONFIRM_REQUIRED') {
+        return res.status(409).json({
+          error: gateErr.message,
+          code: gateErr.code,
+          meta: gateErr.meta,
+        });
+      }
+      throw gateErr;
+    }
 
     const now = new Date().toISOString();
     const { error: updateRecErr } = await supabase
@@ -690,17 +752,38 @@ export async function dischargePatient(req, res) {
 export async function transferBed(req, res) {
   try {
     const { id } = req.params;
-    const { new_bed_id, handover } = req.body;
+    const { new_bed_id, handover, override_reason } = req.body;
     if (!new_bed_id) return res.status(400).json({ error: 'new_bed_id required' });
 
     const { data: record, error: fetchErr } = await supabase
       .from('icu_admission_records')
-      .select('id, patient_id, bed_id')
+      .select('id, patient_id, bed_id, nurse_confirmed_at, admin_confirmed_at')
       .eq('id', id)
       .is('discharge_time', null)
       .single();
     if (fetchErr || !record) return res.status(404).json({ error: 'Admission record not found or already discharged' });
     if (record.bed_id === new_bed_id) return res.status(400).json({ error: 'Patient already in this bed' });
+
+    // REQ-180: dual confirm before bed change
+    try {
+      const { assertIcuDualConfirmed } = await import('../services/icuClinicalService.js');
+      await assertIcuDualConfirmed({
+        admissionRecordId: id,
+        action: 'transfer_bed',
+        overrideReason: override_reason,
+        actor: { id: req.user?.id, email: req.user?.email, role: req.role },
+        req,
+      });
+    } catch (gateErr) {
+      if (gateErr.status === 409 || gateErr.code === 'ICU_DUAL_CONFIRM_REQUIRED') {
+        return res.status(409).json({
+          error: gateErr.message,
+          code: gateErr.code,
+          meta: gateErr.meta,
+        });
+      }
+      throw gateErr;
+    }
 
     const { data: newBed } = await supabase.from('icu_beds').select('id, status').eq('id', new_bed_id).single();
     if (!newBed || newBed.status !== 'available') return res.status(400).json({ error: 'Target bed not available' });

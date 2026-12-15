@@ -59,6 +59,18 @@ export function isViralLoadDue({ nextVlDue, today = new Date() } = {}) {
   return daysBetween(nextVlDue, today) >= 0;
 }
 
+/**
+ * REQ-28: VL is off-schedule when next_vl_due is still in the future (more than grace days away).
+ * Returns { offSchedule, daysEarly, nextVlDue }.
+ */
+export function assessViralLoadSchedule({ nextVlDue, today = new Date(), graceDays = 14 } = {}) {
+  if (!nextVlDue) return { offSchedule: false, daysEarly: null, nextVlDue: null };
+  const daysEarly = daysBetween(today, nextVlDue);
+  if (daysEarly == null) return { offSchedule: false, daysEarly: null, nextVlDue };
+  const offSchedule = daysEarly > Number(graceDays || 0);
+  return { offSchedule, daysEarly, nextVlDue };
+}
+
 export function isUnsuppressed(viralLoad) {
   if (viralLoad == null || viralLoad === '') return false;
   const n = Number(viralLoad);
