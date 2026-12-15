@@ -64,6 +64,18 @@ Same TOTP flow as Admin. Profiles with `can_access_hiv` get `mfa_required` on cr
 
 ---
 
+## B2. Easy NI Batch 2 (ANC / Maternity fields)
+
+**File:** `supabase/migrations/20261216_easy_ni_batch2.sql`
+
+1. Run in Supabase SQL Editor (adds `booking_tests`, `urine_protein`, newborn care + third-stage/maternal vitals columns).
+2. Restart API: `npm start`
+3. Smoke as `acc-midwife@memon1.local`:
+   - `/hms/anc` — booking-test checklist toggles; urine protein on visit + history
+   - `/hms/maternity` — Record delivery: third-stage, mother vitals, essential newborn care; read-back after save
+
+---
+
 ## C. Prior Phase 7 ops (still useful)
 
 ### Patient photos storage

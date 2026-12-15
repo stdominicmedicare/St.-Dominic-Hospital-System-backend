@@ -30,8 +30,27 @@ import {
 } from './mchRules.js';
 import { isAncVisitDefaulter, normalizeCallOutcome } from './defaulterRules.js';
 
+/** REQ-51: ANC booking-test checklist keys (pending|done). */
+export const ANC_BOOKING_TEST_KEYS = ['syphilis', 'hep_b', 'hiv', 'hb', 'blood_group', 'urine'];
+
 function todayStr() {
   return new Date().toISOString().slice(0, 10);
+}
+
+/** Normalize booking_tests jsonb → all keys present as pending|done. */
+export function normalizeBookingTests(raw = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const out = {};
+  for (const key of ANC_BOOKING_TEST_KEYS) {
+    const v = String(src[key] || 'pending').toLowerCase();
+    out[key] = v === 'done' || v === 'complete' || v === 'completed' ? 'done' : 'pending';
+  }
+  return out;
+}
+
+function boolOrNull(v) {
+  if (v == null || v === '') return null;
+  return Boolean(v);
 }
 
 async function chargeByCode(code, { patientId, sourceModule, sourceTable, sourceId, actor, req, quantity = 1 }) {
@@ -160,6 +179,7 @@ export async function listPregnancies({
       const latest = latestByPreg[r.id];
       return {
         ...r,
+        booking_tests: normalizeBookingTests(r.booking_tests),
         patient: p || null,
         age: ageFromDob(p?.date_of_birth),
         ga_weeks: gaWeeksFromLmp(r.lmp),
@@ -191,6 +211,13 @@ export async function registerPregnancy(body = {}, actor = {}, req = null) {
   });
 
   const ancNo = await nextDocumentNo('anc');
+  // REQ-51: seed booking-test checklist; mark done when registration already captured the value
+  const bookingSeed = normalizeBookingTests(body.booking_tests);
+  if (body.blood_group || patient?.blood_group) bookingSeed.blood_group = 'done';
+  if (body.hb_g_dl != null && body.hb_g_dl !== '') bookingSeed.hb = 'done';
+  if (body.hiv_status) bookingSeed.hiv = 'done';
+  if (body.syphilis_status) bookingSeed.syphilis = 'done';
+
   const payload = {
     patient_id: body.patient_id,
     anc_no: ancNo,
@@ -210,11 +237,16 @@ export async function registerPregnancy(body = {}, actor = {}, req = null) {
     high_risk: risk.high_risk,
     high_risk_reasons: risk.reasons,
     risk_notes: body.risk_notes || (risk.reasons.length ? risk.reasons.join('; ') : null),
+    booking_tests: bookingSeed,
     status: 'active',
     created_by: actor.id || null,
   };
 
-  const { data, error } = await supabase.from('anc_pregnancies').insert(payload).select('*').single();
+  let { data, error } = await supabase.from('anc_pregnancies').insert(payload).select('*').single();
+  if (error && /booking_tests|column .* does not exist/i.test(error.message || '')) {
+    const { booking_tests: _bt, ...withoutChecklist } = payload;
+    ({ data, error } = await supabase.from('anc_pregnancies').insert(withoutChecklist).select('*').single());
+  }
   if (error) throw error;
 
   const encounter = await createEncounter({
@@ -241,7 +273,12 @@ export async function registerPregnancy(body = {}, actor = {}, req = null) {
     req,
   });
 
-  return { ...data, encounter_id: encounter.id, patient };
+  return {
+    ...data,
+    booking_tests: normalizeBookingTests(data.booking_tests || bookingSeed),
+    encounter_id: encounter.id,
+    patient,
+  };
 }
 
 /** REQ-53: update EDD from dating scan (or manual override). REQ-54: birth plan / Td history. */
@@ -299,19 +336,31 @@ export async function updatePregnancy(pregnancyId, body = {}, actor = {}, req = 
     updates.td_history = existing.sort((a, b) => Number(a.dose_no) - Number(b.dose_no));
   }
 
+  // REQ-51: booking-test checklist toggle (merge into existing)
+  if (body.booking_tests != null && typeof body.booking_tests === 'object') {
+    updates.booking_tests = normalizeBookingTests({
+      ...normalizeBookingTests(before.booking_tests),
+      ...body.booking_tests,
+    });
+  }
+
   let { data, error } = await supabase
     .from('anc_pregnancies')
     .update(updates)
     .eq('id', pregnancyId)
     .select('*')
     .single();
-  if (error && /column .* does not exist/i.test(error.message || '')) {
-    // Fallback if migration not applied yet — still allow EDD-only update
-    const minimal = { edd: updates.edd, updated_at: updates.updated_at };
-    if (!minimal.edd) throw error;
+  if (error && /booking_tests|column .* does not exist|PGRST204/i.test(error.message || '')) {
+    // Fallback if migration not applied yet — still allow EDD / birth-plan updates
+    const { booking_tests: _bt, ...withoutChecklist } = updates;
+    if (Object.keys(withoutChecklist).length <= 1) {
+      throw new Error(
+        'booking_tests column missing — apply backend/supabase/migrations/20261216_easy_ni_batch2.sql'
+      );
+    }
     ({ data, error } = await supabase
       .from('anc_pregnancies')
-      .update(minimal)
+      .update(withoutChecklist)
       .eq('id', pregnancyId)
       .select('*')
       .single());
@@ -333,7 +382,11 @@ export async function updatePregnancy(pregnancyId, body = {}, actor = {}, req = 
   });
 
   const patient = await patientBrief(before.patient_id);
-  return { ...data, patient };
+  return {
+    ...data,
+    booking_tests: normalizeBookingTests(data.booking_tests),
+    patient,
+  };
 }
 
 export async function listAncVisits(pregnancyId) {
@@ -396,6 +449,10 @@ export async function saveAncVisit(body = {}, actor = {}, req = null) {
     fetal_heart_rate: body.fetal_heart_rate != null ? parseInt(body.fetal_heart_rate, 10) : null,
     presentation: body.presentation || null,
     oedema: body.oedema || null,
+    // REQ-52: optional urine protein (pre-eclampsia screening)
+    urine_protein: body.urine_protein != null && String(body.urine_protein).trim()
+      ? String(body.urine_protein).trim().slice(0, 40)
+      : null,
     iptp_given: Boolean(body.iptp_given),
     iron_folate_given: Boolean(body.iron_folate_given),
     td_given: Boolean(body.td_given),
@@ -412,18 +469,27 @@ export async function saveAncVisit(body = {}, actor = {}, req = null) {
   };
 
   let { data: visit, error } = await supabase.from('anc_visits').insert(payload).select('*').single();
-  if (error && /care_plan_|column .* does not exist/i.test(error.message || '')) {
+  if (error && /care_plan_|urine_protein|column .* does not exist/i.test(error.message || '')) {
     const {
       care_plan_actions: _a,
       care_plan_interval_days: _i,
       care_plan_recorded_at: _r,
-      ...withoutCarePlan
+      urine_protein: _u,
+      ...withoutNewCols
     } = payload;
     ({ data: visit, error } = await supabase
       .from('anc_visits')
-      .insert(withoutCarePlan)
+      .insert(withoutNewCols)
       .select('*')
       .single());
+    // Retry with urine_protein if only care_plan columns were missing
+    if (error && payload.urine_protein != null && !/urine_protein/i.test(error.message || '')) {
+      ({ data: visit, error } = await supabase
+        .from('anc_visits')
+        .insert({ ...withoutNewCols, urine_protein: payload.urine_protein })
+        .select('*')
+        .single());
+    }
   }
   if (error) throw error;
 
@@ -443,6 +509,18 @@ export async function saveAncVisit(body = {}, actor = {}, req = null) {
   ]) {
     if (body[k] !== undefined) pregUpdates[k] = body[k] || null;
   }
+  // REQ-51: optional checklist updates alongside visit; urine protein implies urine test done
+  const bookingMerge =
+    body.booking_tests != null && typeof body.booking_tests === 'object'
+      ? { ...body.booking_tests }
+      : {};
+  if (payload.urine_protein) bookingMerge.urine = 'done';
+  if (Object.keys(bookingMerge).length) {
+    pregUpdates.booking_tests = normalizeBookingTests({
+      ...normalizeBookingTests(preg.booking_tests),
+      ...bookingMerge,
+    });
+  }
   // Append today's Td dose to pregnancy history when marked given
   if (body.td_given) {
     const existing = Array.isArray(preg.td_history) ? [...preg.td_history] : [];
@@ -457,7 +535,22 @@ export async function saveAncVisit(body = {}, actor = {}, req = null) {
       pregUpdates.td_history = existing.sort((a, b) => Number(a.dose_no) - Number(b.dose_no));
     }
   }
-  await supabase.from('anc_pregnancies').update(pregUpdates).eq('id', preg.id);
+  {
+    let { error: pregUpErr } = await supabase.from('anc_pregnancies').update(pregUpdates).eq('id', preg.id);
+    if (pregUpErr && /booking_tests|td_history|birth_plan_|column .* does not exist/i.test(pregUpErr.message || '')) {
+      const {
+        booking_tests: _bt,
+        td_history: _td,
+        birth_plan_facility: _f,
+        birth_plan_transport: _t,
+        birth_plan_companion: _c,
+        birth_plan_emergency_funds: _e,
+        ...legacyPreg
+      } = pregUpdates;
+      ({ error: pregUpErr } = await supabase.from('anc_pregnancies').update(legacyPreg).eq('id', preg.id));
+    }
+    if (pregUpErr) throw pregUpErr;
+  }
 
   let appointment = null;
   if (nextVisit) {
@@ -878,22 +971,63 @@ export async function saveDelivery(body = {}, actor = {}, req = null) {
   const deliveredAt = body.delivered_at || new Date().toISOString();
   const deliveryDate = deliveredAt.slice(0, 10);
 
-  const { data: delivery, error } = await supabase
+  // REQ-56: third-stage management + maternal post-birth vitals
+  const deliveryPayload = {
+    admission_id: adm.id,
+    delivered_at: deliveredAt,
+    mode: body.mode || 'svd',
+    outcome: body.outcome || 'live_birth',
+    complications: body.complications || null,
+    attendant: body.attendant || null,
+    blood_loss_ml: body.blood_loss_ml != null ? parseInt(body.blood_loss_ml, 10) : null,
+    placenta_complete: body.placenta_complete != null ? Boolean(body.placenta_complete) : null,
+    third_stage_oxytocin: boolOrNull(body.third_stage_oxytocin),
+    third_stage_cct: boolOrNull(body.third_stage_cct),
+    third_stage_uterine_massage: boolOrNull(body.third_stage_uterine_massage),
+    third_stage_notes: body.third_stage_notes ? String(body.third_stage_notes).slice(0, 500) : null,
+    mother_post_bp_systolic:
+      body.mother_post_bp_systolic != null && body.mother_post_bp_systolic !== ''
+        ? parseInt(body.mother_post_bp_systolic, 10)
+        : null,
+    mother_post_bp_diastolic:
+      body.mother_post_bp_diastolic != null && body.mother_post_bp_diastolic !== ''
+        ? parseInt(body.mother_post_bp_diastolic, 10)
+        : null,
+    mother_post_pulse:
+      body.mother_post_pulse != null && body.mother_post_pulse !== ''
+        ? parseInt(body.mother_post_pulse, 10)
+        : null,
+    mother_post_temp_c:
+      body.mother_post_temp_c != null && body.mother_post_temp_c !== ''
+        ? Number(body.mother_post_temp_c)
+        : null,
+    notes: body.notes || null,
+    created_by: actor.id || null,
+  };
+
+  let { data: delivery, error } = await supabase
     .from('deliveries')
-    .insert({
-      admission_id: adm.id,
-      delivered_at: deliveredAt,
-      mode: body.mode || 'svd',
-      outcome: body.outcome || 'live_birth',
-      complications: body.complications || null,
-      attendant: body.attendant || null,
-      blood_loss_ml: body.blood_loss_ml != null ? parseInt(body.blood_loss_ml, 10) : null,
-      placenta_complete: body.placenta_complete != null ? Boolean(body.placenta_complete) : null,
-      notes: body.notes || null,
-      created_by: actor.id || null,
-    })
+    .insert(deliveryPayload)
     .select('*')
     .single();
+  if (error && /third_stage_|mother_post_|column .* does not exist/i.test(error.message || '')) {
+    const {
+      third_stage_oxytocin: _o,
+      third_stage_cct: _c,
+      third_stage_uterine_massage: _m,
+      third_stage_notes: _n,
+      mother_post_bp_systolic: _s,
+      mother_post_bp_diastolic: _d,
+      mother_post_pulse: _p,
+      mother_post_temp_c: _t,
+      ...legacyDelivery
+    } = deliveryPayload;
+    ({ data: delivery, error } = await supabase
+      .from('deliveries')
+      .insert(legacyDelivery)
+      .select('*')
+      .single());
+  }
   if (error) throw error;
 
   await supabase
@@ -942,22 +1076,38 @@ export async function saveDelivery(body = {}, actor = {}, req = null) {
           ? Math.round(Number(nb.weight_kg) * 1000)
           : null;
 
-    const { data: n, error: nErr } = await supabase
+    // REQ-55: essential newborn care (vit K, eye care, breastfeeding, kangaroo)
+    const newbornPayload = {
+      delivery_id: delivery.id,
+      sex: nb.sex || null,
+      birth_weight_g: weightG,
+      apgar_1: nb.apgar_1 != null ? parseInt(nb.apgar_1, 10) : null,
+      apgar_5: nb.apgar_5 != null ? parseInt(nb.apgar_5, 10) : null,
+      linked_patient_id: babyPatient.id,
+      mother_patient_id: adm.patient_id,
+      bcg_given: Boolean(nb.bcg_given),
+      opv0_given: Boolean(nb.opv0_given),
+      vitamin_k_given: Boolean(nb.vitamin_k_given),
+      eye_care_given: Boolean(nb.eye_care_given),
+      breastfeeding_initiated: Boolean(nb.breastfeeding_initiated),
+      kangaroo_care: Boolean(nb.kangaroo_care),
+      notes: nb.notes || null,
+    };
+    let { data: n, error: nErr } = await supabase
       .from('newborns')
-      .insert({
-        delivery_id: delivery.id,
-        sex: nb.sex || null,
-        birth_weight_g: weightG,
-        apgar_1: nb.apgar_1 != null ? parseInt(nb.apgar_1, 10) : null,
-        apgar_5: nb.apgar_5 != null ? parseInt(nb.apgar_5, 10) : null,
-        linked_patient_id: babyPatient.id,
-        mother_patient_id: adm.patient_id,
-        bcg_given: Boolean(nb.bcg_given),
-        opv0_given: Boolean(nb.opv0_given),
-        notes: nb.notes || null,
-      })
+      .insert(newbornPayload)
       .select('*')
       .single();
+    if (nErr && /vitamin_k|eye_care|breastfeeding_initiated|kangaroo_care|column .* does not exist/i.test(nErr.message || '')) {
+      const {
+        vitamin_k_given: _vk,
+        eye_care_given: _ec,
+        breastfeeding_initiated: _bf,
+        kangaroo_care: _kc,
+        ...legacyNb
+      } = newbornPayload;
+      ({ data: n, error: nErr } = await supabase.from('newborns').insert(legacyNb).select('*').single());
+    }
     if (nErr) throw nErr;
     newborn = n;
 
