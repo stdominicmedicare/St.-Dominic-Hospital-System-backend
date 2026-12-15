@@ -14,6 +14,7 @@ import {
   searchIcd10,
   listLinkedFamily,
   PATIENT_SELECT,
+  PATIENT_SELECT_LEGACY,
   buildFullName,
 } from '../services/patientHmsService.js';
 import { getExistingModuleCounts } from '../services/existingModulesService.js';
@@ -195,12 +196,20 @@ export async function patientsRegister(req, res) {
 
 export async function patientsGet(req, res) {
   try {
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('profiles')
       .select(PATIENT_SELECT)
       .eq('id', req.params.id)
       .eq('role', 'Patient')
       .single();
+    if (error && /known_as|name_history|column .* does not exist/i.test(error.message || '')) {
+      ({ data, error } = await supabase
+        .from('profiles')
+        .select(PATIENT_SELECT_LEGACY)
+        .eq('id', req.params.id)
+        .eq('role', 'Patient')
+        .single());
+    }
     if (error || !data) return res.status(404).json({ error: 'Patient not found' });
     await writeAuditLog({
       actorId: req.user?.id,

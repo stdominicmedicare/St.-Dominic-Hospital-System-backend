@@ -23,6 +23,8 @@ export const PATIENT_SELECT = [
   'first_name',
   'middle_name',
   'last_name',
+  'known_as',
+  'name_history',
   'sex',
   'phone',
   'mrn',
@@ -191,6 +193,8 @@ export async function registerHmsPatient(body = {}, actor = {}, req = null) {
     first_name: body.first_name || null,
     middle_name: body.middle_name || null,
     last_name: body.last_name || null,
+    known_as: body.known_as != null && String(body.known_as).trim() ? String(body.known_as).trim() : null,
+    name_history: [],
     sex: body.sex,
     phone: body.phone || null,
     date_of_birth: dateOfBirth,
@@ -216,8 +220,14 @@ export async function registerHmsPatient(body = {}, actor = {}, req = null) {
   };
 
   let { error: updErr } = await supabase.from('profiles').update(demo).eq('id', authData.user.id);
-  if (updErr && /dob_estimated|estimated_age_years|column .* does not exist/i.test(updErr.message || '')) {
-    const { dob_estimated: _de, estimated_age_years: _ea, ...withoutEst } = demo;
+  if (updErr && /dob_estimated|estimated_age_years|known_as|name_history|column .* does not exist/i.test(updErr.message || '')) {
+    const {
+      dob_estimated: _de,
+      estimated_age_years: _ea,
+      known_as: _ka,
+      name_history: _nh,
+      ...withoutEst
+    } = demo;
     ({ error: updErr } = await supabase.from('profiles').update(withoutEst).eq('id', authData.user.id));
   }
   if (updErr) throw updErr;
@@ -255,12 +265,26 @@ export async function registerHmsPatient(body = {}, actor = {}, req = null) {
 }
 
 export async function updateHmsPatient(id, body = {}, actor = {}, req = null) {
-  const { data: before } = await supabase
-    .from('profiles')
-    .select(PATIENT_SELECT)
-    .eq('id', id)
-    .eq('role', 'Patient')
-    .single();
+  let before;
+  {
+    const { data, error } = await supabase
+      .from('profiles')
+      .select(PATIENT_SELECT)
+      .eq('id', id)
+      .eq('role', 'Patient')
+      .single();
+    if (error && /known_as|name_history|column .* does not exist/i.test(error.message || '')) {
+      const legacy = await supabase
+        .from('profiles')
+        .select(PATIENT_SELECT_LEGACY)
+        .eq('id', id)
+        .eq('role', 'Patient')
+        .single();
+      before = legacy.data;
+    } else {
+      before = data;
+    }
+  }
   if (!before) throw new Error('Patient not found');
 
   const updates = { updated_at: new Date().toISOString() };
@@ -268,6 +292,7 @@ export async function updateHmsPatient(id, body = {}, actor = {}, req = null) {
     'first_name',
     'middle_name',
     'last_name',
+    'known_as',
     'sex',
     'phone',
     'date_of_birth',
@@ -286,17 +311,54 @@ export async function updateHmsPatient(id, body = {}, actor = {}, req = null) {
   for (const f of fields) {
     if (body[f] !== undefined) updates[f] = body[f];
   }
-  if (body.full_name !== undefined || body.first_name !== undefined || body.last_name !== undefined) {
-    updates.full_name = buildFullName({ ...before, ...body, ...updates });
+  if (body.known_as !== undefined) {
+    updates.known_as =
+      body.known_as != null && String(body.known_as).trim() ? String(body.known_as).trim() : null;
+  }
+  // Rebuild display name from parts when names change — do not keep stale full_name (REQ-90 rename)
+  if (body.full_name !== undefined) {
+    updates.full_name = String(body.full_name).trim();
+  } else if (
+    body.first_name !== undefined ||
+    body.last_name !== undefined ||
+    body.middle_name !== undefined
+  ) {
+    updates.full_name = buildFullName({
+      first_name: updates.first_name !== undefined ? updates.first_name : before.first_name,
+      middle_name: updates.middle_name !== undefined ? updates.middle_name : before.middle_name,
+      last_name: updates.last_name !== undefined ? updates.last_name : before.last_name,
+      full_name: null,
+    });
   }
 
-  const { data, error } = await supabase
+  // REQ-88: append prior display name when legal/display name changes
+  if (updates.full_name && updates.full_name !== before.full_name) {
+    const hist = Array.isArray(before.name_history) ? [...before.name_history] : [];
+    hist.push({
+      full_name: before.full_name,
+      changed_at: new Date().toISOString(),
+      changed_by: actor?.id || actor?.email || null,
+    });
+    updates.name_history = hist.slice(-50);
+  }
+
+  let { data, error } = await supabase
     .from('profiles')
     .update(updates)
     .eq('id', id)
     .eq('role', 'Patient')
     .select(PATIENT_SELECT)
     .single();
+  if (error && /known_as|name_history|column .* does not exist/i.test(error.message || '')) {
+    const { known_as: _ka, name_history: _nh, ...withoutName } = updates;
+    ({ data, error } = await supabase
+      .from('profiles')
+      .update(withoutName)
+      .eq('id', id)
+      .eq('role', 'Patient')
+      .select(PATIENT_SELECT_LEGACY)
+      .single());
+  }
   if (error) throw error;
 
   await writeAuditLog({
@@ -363,12 +425,20 @@ export async function deactivatePatient(id, reason, actor = {}, req = null) {
  * HIV module hidden unless can_access_hiv.
  */
 export async function getHmsTimeline(patientId, { canAccessHiv = false, actor = {}, req = null } = {}) {
-  const { data: patient, error: pErr } = await supabase
+  let { data: patient, error: pErr } = await supabase
     .from('profiles')
     .select(PATIENT_SELECT)
     .eq('id', patientId)
     .eq('role', 'Patient')
     .single();
+  if (pErr && /known_as|name_history|column .* does not exist/i.test(pErr.message || '')) {
+    ({ data: patient, error: pErr } = await supabase
+      .from('profiles')
+      .select(PATIENT_SELECT_LEGACY)
+      .eq('id', patientId)
+      .eq('role', 'Patient')
+      .single());
+  }
   if (pErr || !patient) throw new Error('Patient not found');
 
   const [
@@ -516,7 +586,7 @@ export async function getHmsTimeline(patientId, { canAccessHiv = false, actor = 
   return { patient, events, count: events.length };
 }
 
-const PATIENT_SELECT_LEGACY =
+export const PATIENT_SELECT_LEGACY =
   'id, email, full_name, phone, mrn, date_of_birth, dob_estimated, estimated_age_years, role, is_active, merged_into_id, data_consent, data_consent_at, data_consent_method, created_at, updated_at';
 
 export async function listPatientsForHms({
@@ -561,9 +631,10 @@ export async function listPatientsForHms({
             : `mrn.ilike.${pattern},phone.ilike.${pattern}`;
         query = query.or(idClause);
       } else {
+        // REQ-88: optionally match known_as when column is in select
         const orClause =
           selectCols === PATIENT_SELECT
-            ? `full_name.ilike.${pattern},mrn.ilike.${pattern},phone.ilike.${pattern},national_id.ilike.${pattern},insurance_member_no.ilike.${pattern}`
+            ? `full_name.ilike.${pattern},known_as.ilike.${pattern},mrn.ilike.${pattern},phone.ilike.${pattern},national_id.ilike.${pattern},insurance_member_no.ilike.${pattern}`
             : `full_name.ilike.${pattern},mrn.ilike.${pattern},phone.ilike.${pattern}`;
         query = query.or(orClause);
       }

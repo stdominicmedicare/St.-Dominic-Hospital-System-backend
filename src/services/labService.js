@@ -769,7 +769,7 @@ export async function listWorklist({ status = null, pendingOnly = true } = {}) {
   let q = supabase
     .from('lab_orders')
     .select(
-      '*, patient:profiles!lab_orders_patient_id_fkey(id, full_name, mrn), items:lab_order_items(*, test:lab_tests(*), result:lab_results(*))'
+      '*, patient:profiles!lab_orders_patient_id_fkey(id, full_name, mrn, date_of_birth), items:lab_order_items(*, test:lab_tests(*), result:lab_results(*))'
     )
     .order('ordered_at', { ascending: true })
     .limit(150);

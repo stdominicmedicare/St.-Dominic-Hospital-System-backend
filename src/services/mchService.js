@@ -1052,12 +1052,18 @@ export async function saveDelivery(body = {}, actor = {}, req = null) {
   const isLive = (body.outcome || 'live_birth') === 'live_birth';
 
   if (isLive) {
-    // Baby gets OWN patient record linked to mother
+    // Baby gets OWN patient record linked to mother (REQ-90: Twin 1/2 + rename keeps same MRN/CH)
     const motherSurname = (mother?.last_name || mother?.full_name || 'Baby').split(/\s+/).pop();
+    const twinIndexRaw = nb.twin_index != null && nb.twin_index !== '' ? parseInt(nb.twin_index, 10) : null;
+    const twinIndex = twinIndexRaw === 1 || twinIndexRaw === 2 ? twinIndexRaw : null;
+    const babyFirst =
+      (nb.first_name && String(nb.first_name).trim()) ||
+      (twinIndex != null ? `Twin ${twinIndex}` : 'Baby');
+    const babyLast = (nb.last_name && String(nb.last_name).trim()) || `of ${motherSurname}`;
     babyPatient = await registerHmsPatient(
       {
-        first_name: nb.first_name || 'Baby',
-        last_name: nb.last_name || `of ${motherSurname}`,
+        first_name: babyFirst,
+        last_name: babyLast,
         sex: nb.sex === 'female' ? 'female' : nb.sex === 'male' ? 'male' : 'unknown',
         date_of_birth: deliveryDate,
         next_of_kin: mother?.full_name || null,
@@ -1085,6 +1091,7 @@ export async function saveDelivery(body = {}, actor = {}, req = null) {
       apgar_5: nb.apgar_5 != null ? parseInt(nb.apgar_5, 10) : null,
       linked_patient_id: babyPatient.id,
       mother_patient_id: adm.patient_id,
+      twin_index: twinIndex,
       bcg_given: Boolean(nb.bcg_given),
       opv0_given: Boolean(nb.opv0_given),
       vitamin_k_given: Boolean(nb.vitamin_k_given),
@@ -1098,15 +1105,26 @@ export async function saveDelivery(body = {}, actor = {}, req = null) {
       .insert(newbornPayload)
       .select('*')
       .single();
-    if (nErr && /vitamin_k|eye_care|breastfeeding_initiated|kangaroo_care|column .* does not exist/i.test(nErr.message || '')) {
+    if (nErr && /vitamin_k|eye_care|breastfeeding_initiated|kangaroo_care|twin_index|column .* does not exist/i.test(nErr.message || '')) {
       const {
         vitamin_k_given: _vk,
         eye_care_given: _ec,
         breastfeeding_initiated: _bf,
         kangaroo_care: _kc,
+        twin_index: _ti,
         ...legacyNb
       } = newbornPayload;
+      // Retry without newer columns; if twin_index alone fails, drop only that
       ({ data: n, error: nErr } = await supabase.from('newborns').insert(legacyNb).select('*').single());
+      if (nErr && /vitamin_k|eye_care|breastfeeding_initiated|kangaroo_care|column .* does not exist/i.test(nErr.message || '')) {
+        const retryPayload = { ...newbornPayload };
+        delete retryPayload.vitamin_k_given;
+        delete retryPayload.eye_care_given;
+        delete retryPayload.breastfeeding_initiated;
+        delete retryPayload.kangaroo_care;
+        delete retryPayload.twin_index;
+        ({ data: n, error: nErr } = await supabase.from('newborns').insert(retryPayload).select('*').single());
+      }
     }
     if (nErr) throw nErr;
     newborn = n;
@@ -1682,12 +1700,39 @@ export async function listVaccineCards({
     ? await supabase.from('profiles').select('id, full_name, mrn, date_of_birth').in('id', patientIds)
     : { data: [] };
   const byId = Object.fromEntries((patients || []).map((p) => [p.id, p]));
-  return rows.map((r) => ({
-    ...r,
-    patient: byId[r.patient_id] || null,
-    days_late: r.status === 'overdue' ? daysLate(r.due_date, today) : 0,
-    newborn_flag: newbornOnly || ['BCG', 'OPV0', 'OPV-0', 'OPV_0'].includes(r.vaccine_code),
-  }));
+
+  // REQ-86: attach mother name when child linked via newborns
+  let motherByChild = {};
+  if (patientIds.length) {
+    const { data: newbornLinks } = await supabase
+      .from('newborns')
+      .select('linked_patient_id, mother_patient_id')
+      .in('linked_patient_id', patientIds);
+    const motherIds = [...new Set((newbornLinks || []).map((n) => n.mother_patient_id).filter(Boolean))];
+    let motherProfiles = {};
+    if (motherIds.length) {
+      const { data: moms } = await supabase.from('profiles').select('id, full_name, mrn').in('id', motherIds);
+      motherProfiles = Object.fromEntries((moms || []).map((m) => [m.id, m]));
+    }
+    for (const n of newbornLinks || []) {
+      if (n.linked_patient_id && n.mother_patient_id && motherProfiles[n.mother_patient_id]) {
+        motherByChild[n.linked_patient_id] = motherProfiles[n.mother_patient_id];
+      }
+    }
+  }
+
+  return rows.map((r) => {
+    const mother = motherByChild[r.patient_id] || null;
+    return {
+      ...r,
+      patient: byId[r.patient_id] || null,
+      mother,
+      mother_name: mother?.full_name || null,
+      mother_linked: Boolean(mother),
+      days_late: r.status === 'overdue' ? daysLate(r.due_date, today) : 0,
+      newborn_flag: newbornOnly || ['BCG', 'OPV0', 'OPV-0', 'OPV_0'].includes(r.vaccine_code),
+    };
+  });
 }
 
 export async function getChildVaccineCard(patientId) {
@@ -1698,7 +1743,28 @@ export async function getChildVaccineCard(patientId) {
     .order('due_date');
   if (error) throw error;
   const patient = await patientBrief(patientId);
-  return { patient, doses: data || [] };
+
+  // REQ-86: always surface mother name (or clear “not linked”)
+  let mother = null;
+  const { data: newbornLink } = await supabase
+    .from('newborns')
+    .select('mother_patient_id, twin_index')
+    .eq('linked_patient_id', patientId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (newbornLink?.mother_patient_id) {
+    mother = await patientBrief(newbornLink.mother_patient_id);
+  }
+
+  return {
+    patient,
+    doses: data || [],
+    mother,
+    mother_name: mother?.full_name || null,
+    mother_linked: Boolean(mother),
+    twin_index: newbornLink?.twin_index ?? null,
+  };
 }
 
 export async function registerImmChild(body = {}, actor = {}, req = null) {
