@@ -328,14 +328,18 @@ export async function dispenseFefo({
 }
 
 export async function listStock({ search = '' } = {}) {
-  let mq = supabase
-    .from('medicines')
-    .select(
-      'id, name, strength, form, unit, category, stock_quantity, reorder_level, low_stock_threshold, selling_price, price_per_unit, unit_cost, supplier, is_active'
-    )
-    .order('name');
+  const selectFull =
+    'id, name, strength, form, unit, base_unit, units_per_pack, aliases, is_controlled, requires_cold_chain, category, stock_quantity, reorder_level, low_stock_threshold, selling_price, price_per_unit, unit_cost, supplier, is_active';
+  const selectLegacy =
+    'id, name, strength, form, unit, category, stock_quantity, reorder_level, low_stock_threshold, selling_price, price_per_unit, unit_cost, supplier, is_active';
+  let mq = supabase.from('medicines').select(selectFull).order('name');
   if (search) mq = mq.ilike('name', `%${search}%`);
-  const { data: meds, error } = await mq;
+  let { data: meds, error } = await mq;
+  if (error && /base_unit|units_per_pack|aliases|is_controlled|requires_cold_chain|column .* does not exist/i.test(error.message)) {
+    mq = supabase.from('medicines').select(selectLegacy).order('name');
+    if (search) mq = mq.ilike('name', `%${search}%`);
+    ({ data: meds, error } = await mq);
+  }
   if (error) throw error;
 
   const ids = (meds || []).map((m) => m.id);

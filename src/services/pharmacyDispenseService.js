@@ -12,6 +12,14 @@ import {
 } from './paymentPolicyService.js';
 import { evaluatePrescribeProvisionalGate } from './provisionalOrderService.js';
 import { requireDualId } from './dualIdService.js';
+import {
+  evaluateInteractions,
+  evaluateDtgIronFlag,
+  suggestSubstitutes,
+  doseSanityNotes,
+} from './pharmacyRulesService.js';
+import { bookAppointment } from './appointmentService.js';
+import { addControlledEntry } from './pharmacyOpsService.js';
 
 /**
  * Snapshot allergies / weight / pregnancy / key labs for prescribe safety (REQ-5).
@@ -307,10 +315,22 @@ export async function listToDispense() {
     .in('id', patientIds);
   const patientMap = Object.fromEntries((patients || []).map((p) => [p.id, p]));
 
-  const { data: items } = await supabase
+  // Disambiguate medicines embed: medicine_id vs suggested_substitute_id (REQ-9)
+  let { data: items, error: itemsErr } = await supabase
     .from('prescription_items')
-    .select('*, medicine:medicines(id, name, stock_quantity, selling_price, price_per_unit, unit)')
+    .select(
+      '*, medicine:medicines!medicine_id(id, name, stock_quantity, selling_price, price_per_unit, unit, base_unit, units_per_pack, is_controlled, category)'
+    )
     .in('prescription_id', ids);
+  if (itemsErr && /base_unit|units_per_pack|is_controlled|column .* does not exist/i.test(itemsErr.message)) {
+    ({ data: items, error: itemsErr } = await supabase
+      .from('prescription_items')
+      .select(
+        '*, medicine:medicines!medicine_id(id, name, stock_quantity, selling_price, price_per_unit, unit, category)'
+      )
+      .in('prescription_id', ids));
+  }
+  if (itemsErr) throw itemsErr;
 
   const byRx = {};
   for (const it of items || []) {
@@ -318,21 +338,386 @@ export async function listToDispense() {
     byRx[it.prescription_id].push(it);
   }
 
-  const enriched = [];
-  for (const r of list || []) {
-    const payment = await paymentStatusForSource({
-      lineIds: r.invoice_line_ids || [],
-      sourceTable: 'prescriptions',
-      sourceId: r.id,
-    });
-    enriched.push({
-      ...r,
-      patient: patientMap[r.patient_id] || null,
-      items: byRx[r.id] || [],
-      payment,
-    });
-  }
+  // Parallel enrich — avoid serial payment/review/substitute N+1 (was ~15s+ for screenshots)
+  const enriched = await Promise.all(
+    (list || []).map(async (r) => {
+      const rxItems = (byRx[r.id] || []).map((it) => {
+        const ordered = Number(it.quantity) || 0;
+        const done = Number(it.qty_dispensed) || 0;
+        return { ...it, owed_qty: Math.max(0, ordered - done) };
+      });
+      const [payment, review] = await Promise.all([
+        paymentStatusForSource({
+          lineIds: r.invoice_line_ids || [],
+          sourceTable: 'prescriptions',
+          sourceId: r.id,
+        }),
+        buildReviewSnapshot(r, rxItems, { light: true }).catch(() => null),
+      ]);
+      return {
+        ...r,
+        patient: patientMap[r.patient_id] || null,
+        items: rxItems,
+        payment,
+        review,
+      };
+    })
+  );
   return enriched;
+}
+
+async function buildReviewSnapshot(rx, items, { light = false } = {}) {
+  const doseNotes = doseSanityNotes(items);
+  const stored = Array.isArray(rx.interaction_warnings_json) ? rx.interaction_warnings_json : [];
+  let warnings = stored;
+  let dtgIron = {
+    fires: stored.some((w) => w?.code === 'DTG_IRON'),
+    counselling: stored.find((w) => w?.code === 'DTG_IRON')?.counselling || null,
+  };
+
+  if (!light || !stored.length) {
+    const interactions = await evaluateInteractions({ items });
+    warnings = [...interactions.warnings];
+    if (!light) {
+      dtgIron = await evaluateDtgIronFlag({
+        patientId: rx.patient_id,
+        items,
+      });
+    } else {
+      // Light path: detect DTG+iron from item labels only (no ANC/HIV round-trips)
+      const labels = items.map(
+        (it) => `${it.medicine?.name || ''} ${it.medication_text || ''}`.toLowerCase()
+      );
+      const hasDtg = labels.some((l) => /dolutegravir|\bdtg\b/.test(l));
+      const hasIron = labels.some((l) => /iron|ferrous|folate/.test(l));
+      const pregnant = /pregnant/i.test(String(rx.pregnancy_status || ''));
+      if (hasDtg && hasIron) {
+        dtgIron = {
+          fires: true,
+          pregnant,
+          counselling:
+            'Take dolutegravir (DTG) either 2 hours before or 6 hours after iron/folate. Do not take together.',
+        };
+        warnings.push({
+          severity: 'warn',
+          message: pregnant
+            ? 'DTG + iron in pregnancy — timing counselling required'
+            : 'DTG + iron — timing counselling required',
+          counselling: dtgIron.counselling,
+          hard_block: false,
+          code: 'DTG_IRON',
+        });
+      }
+    }
+    if (!light && dtgIron.fires && !warnings.some((w) => w.code === 'DTG_IRON')) {
+      warnings.push({
+        severity: 'warn',
+        message: 'DTG + iron in pregnancy — timing counselling required',
+        counselling: dtgIron.counselling,
+        hard_block: false,
+        code: 'DTG_IRON',
+      });
+    }
+  }
+
+  return {
+    reviewed: Boolean(rx.pharmacist_reviewed_at),
+    reviewed_at: rx.pharmacist_reviewed_at || null,
+    dose_notes: doseNotes,
+    interactions: warnings,
+    requires_ack: warnings.length > 0 && !rx.interaction_ack_at,
+    ack_at: rx.interaction_ack_at || null,
+    dtg_iron: dtgIron,
+    hard_blocks: warnings.filter((w) => w.hard_block),
+  };
+}
+
+/**
+ * REQ-9: pharmacist review step (dose + interactions). Warn policy — ack required when warnings exist.
+ */
+export async function reviewPrescription({
+  prescriptionId,
+  notes = null,
+  acknowledgeInteractions = false,
+  dtgIronCounselled = false,
+  dtgIronNotes = null,
+  actor = {},
+  req = null,
+}) {
+  const { data: rx } = await supabase.from('prescriptions').select('*').eq('id', prescriptionId).single();
+  if (!rx) throw new Error('Prescription not found');
+  if (!['pending', 'active'].includes(rx.status)) {
+    throw new Error('Prescription is not awaiting dispense');
+  }
+
+  const { data: items } = await supabase
+    .from('prescription_items')
+    .select('*, medicine:medicines!medicine_id(*)')
+    .eq('prescription_id', prescriptionId);
+
+  const snapshot = await buildReviewSnapshot(rx, items || []);
+  if (snapshot.hard_blocks?.length) {
+    const err = new Error(snapshot.hard_blocks[0].message);
+    err.code = 'INTERACTION_BLOCK';
+    err.status = 400;
+    err.warnings = snapshot.hard_blocks;
+    throw err;
+  }
+
+  const now = new Date().toISOString();
+  const patch = {
+    pharmacist_reviewed_at: now,
+    pharmacist_reviewed_by: actor.id || null,
+    pharmacist_review_notes: notes || null,
+    interaction_warnings_json: snapshot.interactions || [],
+    updated_at: now,
+  };
+
+  if (acknowledgeInteractions || !(snapshot.interactions || []).length) {
+    patch.interaction_ack_at = now;
+    patch.interaction_ack_by = actor.id || null;
+  }
+
+  if (dtgIronCounselled || (snapshot.dtg_iron?.fires && acknowledgeInteractions)) {
+    patch.dtg_iron_counselled_at = now;
+    patch.dtg_iron_counselled_by = actor.id || null;
+    patch.dtg_iron_counsel_notes =
+      dtgIronNotes || snapshot.dtg_iron?.counselling || notes || null;
+  }
+
+  const { data: updated, error } = await supabase
+    .from('prescriptions')
+    .update(patch)
+    .eq('id', prescriptionId)
+    .select('*')
+    .single();
+  if (error) {
+    // Columns may be missing if migration not applied — still return snapshot
+    if (/column .* does not exist/i.test(error.message)) {
+      return { ...rx, review: snapshot, _review_persisted: false };
+    }
+    throw error;
+  }
+
+  await writeAuditLog({
+    actorId: actor.id || null,
+    actorEmail: actor.email || null,
+    actorRole: actor.role || null,
+    action: 'edit',
+    resourceType: 'prescription',
+    resourceId: prescriptionId,
+    patientId: rx.patient_id,
+    module: 'pharmacy',
+    after: { review: snapshot, notes },
+    req,
+  });
+
+  return { ...updated, review: snapshot, items };
+}
+
+/**
+ * REQ-9 AC9.2: query / return prescription with message to prescriber.
+ */
+export async function queryOrRejectPrescription({
+  prescriptionId,
+  message,
+  mode = 'query',
+  actor = {},
+  req = null,
+}) {
+  if (!message || !String(message).trim()) throw new Error('message required');
+  const { data: rx } = await supabase.from('prescriptions').select('*').eq('id', prescriptionId).single();
+  if (!rx) throw new Error('Prescription not found');
+  if (!['pending', 'active'].includes(rx.status)) {
+    throw new Error('Prescription cannot be queried in current status');
+  }
+
+  const now = new Date().toISOString();
+  const status = mode === 'reject' ? 'rejected' : 'rejected';
+  const patch = {
+    status,
+    query_message: String(message).trim(),
+    queried_at: now,
+    queried_by: actor.id || null,
+    updated_at: now,
+  };
+
+  let { data, error } = await supabase
+    .from('prescriptions')
+    .update(patch)
+    .eq('id', prescriptionId)
+    .select('*')
+    .single();
+  if (error && /query_message|queried_at|queried_by|column .* does not exist/i.test(error.message)) {
+    ({ data, error } = await supabase
+      .from('prescriptions')
+      .update({ status: 'rejected', updated_at: now })
+      .eq('id', prescriptionId)
+      .select('*')
+      .single());
+  }
+  if (error) throw error;
+
+  if (rx.encounter_id) {
+    await supabase
+      .from('encounters')
+      .update({ status: 'cancelled', updated_at: now })
+      .eq('id', rx.encounter_id);
+  }
+
+  await writeAuditLog({
+    actorId: actor.id || null,
+    actorEmail: actor.email || null,
+    actorRole: actor.role || null,
+    action: 'edit',
+    resourceType: 'prescription',
+    resourceId: prescriptionId,
+    patientId: rx.patient_id,
+    module: 'pharmacy',
+    after: data,
+    metadata: { mode, message: String(message).trim() },
+    req,
+  });
+
+  return data;
+}
+
+/**
+ * REQ-68: owed items worklist (remaining qty on active/partial Rx).
+ */
+export async function listOwedItems() {
+  let { data: items, error } = await supabase
+    .from('prescription_items')
+    .select(
+      '*, medicine:medicines!medicine_id(id, name, unit, base_unit, stock_quantity), prescription:prescriptions!inner(id, status, patient_id, created_at, medication)'
+    )
+    .in('status', ['partial', 'out_of_stock', 'prescribed', 'ready'])
+    .order('created_at', { ascending: true })
+    .limit(200);
+  if (error && /base_unit|column .* does not exist/i.test(error.message)) {
+    ({ data: items, error } = await supabase
+      .from('prescription_items')
+      .select(
+        '*, medicine:medicines!medicine_id(id, name, unit, stock_quantity), prescription:prescriptions!inner(id, status, patient_id, created_at, medication)'
+      )
+      .in('status', ['partial', 'out_of_stock', 'prescribed', 'ready'])
+      .order('created_at', { ascending: true })
+      .limit(200));
+  }
+  if (error) throw error;
+
+  const owed = (items || [])
+    .map((it) => {
+      const ordered = Number(it.quantity) || 0;
+      const done = Number(it.qty_dispensed) || 0;
+      const remaining = Math.max(0, ordered - done);
+      return { ...it, owed_qty: remaining };
+    })
+    .filter((it) => it.owed_qty > 0 && ['pending', 'active'].includes(it.prescription?.status));
+
+  const patientIds = [...new Set(owed.map((i) => i.prescription?.patient_id).filter(Boolean))];
+  const { data: patients } = patientIds.length
+    ? await supabase.from('profiles').select('id, full_name, mrn, phone').in('id', patientIds)
+    : { data: [] };
+  const pmap = Object.fromEntries((patients || []).map((p) => [p.id, p]));
+
+  const needSubs = owed.filter(
+    (it) => it.status === 'out_of_stock' || (it.medicine && (it.medicine.stock_quantity || 0) <= 0)
+  );
+  const subResults = await Promise.all(
+    needSubs.map((it) =>
+      suggestSubstitutes({
+        medicineId: it.medicine_id,
+        medicationText: it.medication_text,
+        limit: 3,
+      }).catch(() => [])
+    )
+  );
+  const subById = Object.fromEntries(needSubs.map((it, i) => [it.id, subResults[i]]));
+  for (const it of owed) {
+    it.patient = pmap[it.prescription?.patient_id] || null;
+    if (subById[it.id]) it.suggested_substitutes = subById[it.id];
+  }
+  return owed;
+}
+
+/**
+ * REQ-168: book pharmacy refill pick-up into shared Appointments (+ optional SMS).
+ */
+export async function bookPharmacyRefillPickup({
+  patientId,
+  scheduledAt,
+  reason = 'Pharmacy refill pick-up',
+  reminderPhone = null,
+  reminderSms = true,
+  notes = null,
+  prescriptionId = null,
+  actor = {},
+  req = null,
+}) {
+  if (!patientId) throw new Error('patientId required');
+  if (!scheduledAt) throw new Error('scheduledAt required');
+
+  const appt = await bookAppointment({
+    patientId,
+    clinic: 'pharmacy',
+    scheduledAt,
+    reason,
+    reminderPhone,
+    reminderSms,
+    notes: notes || (prescriptionId ? `Rx ${prescriptionId}` : null),
+    sourceModule: 'pharmacy',
+    actor,
+    req,
+  });
+
+  await writeAuditLog({
+    actorId: actor.id || null,
+    actorEmail: actor.email || null,
+    actorRole: actor.role || null,
+    action: 'create',
+    resourceType: 'appointment',
+    resourceId: appt.id,
+    patientId,
+    module: 'pharmacy',
+    after: appt,
+    req,
+  });
+
+  return appt;
+}
+
+/**
+ * REQ-168 AC168.2 helper used by lab controller — book sample time with prep notes.
+ */
+export async function bookLabSampleAppointment({
+  patientId,
+  scheduledAt,
+  reason = 'Lab sample',
+  preparationInstructions = null,
+  reminderPhone = null,
+  reminderSms = true,
+  notes = null,
+  labOrderId = null,
+  actor = {},
+  req = null,
+}) {
+  if (!patientId) throw new Error('patientId required');
+  if (!scheduledAt) throw new Error('scheduledAt required');
+  const prep = preparationInstructions || notes;
+  const appt = await bookAppointment({
+    patientId,
+    clinic: 'lab',
+    scheduledAt,
+    reason,
+    reminderPhone,
+    reminderSms,
+    notes: [prep, labOrderId ? `Order ${labOrderId}` : null].filter(Boolean).join(' · ') || null,
+    sourceModule: 'lab',
+    actor,
+    req,
+  });
+  return appt;
 }
 
 /**
@@ -390,6 +775,26 @@ export async function dispensePrescription({
     gate: 'pharmacy_dispense',
   });
 
+  // REQ-9: pharmacist review + interaction acknowledge (warn policy) before dispense
+  // Only enforce when migration columns are present on the row.
+  if (Object.prototype.hasOwnProperty.call(rx, 'pharmacist_reviewed_at') && !rx.pharmacist_reviewed_at) {
+    const err = new Error('Pharmacist review required before dispense');
+    err.code = 'REVIEW_REQUIRED';
+    err.status = 400;
+    throw err;
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(rx, 'interaction_ack_at') &&
+    Array.isArray(rx.interaction_warnings_json) &&
+    rx.interaction_warnings_json.length &&
+    !rx.interaction_ack_at
+  ) {
+    const err = new Error('Acknowledge interaction warnings before dispense');
+    err.code = 'INTERACTION_ACK_REQUIRED';
+    err.status = 400;
+    throw err;
+  }
+
   const { data: existingLines } = await supabase
     .from('invoice_lines')
     .select('id')
@@ -399,7 +804,7 @@ export async function dispensePrescription({
 
   const { data: items } = await supabase
     .from('prescription_items')
-    .select('*, medicine:medicines(*)')
+    .select('*, medicine:medicines!medicine_id(*)')
     .eq('prescription_id', prescriptionId);
   if (!items?.length) throw new Error('No prescription items');
 
@@ -463,11 +868,46 @@ export async function dispensePrescription({
     const newDispensed = already + take;
     const itemStatus = newDispensed >= ordered ? 'dispensed' : 'partial';
     if (itemStatus !== 'dispensed') anyPartial = true;
+    const owedQty = Math.max(0, ordered - newDispensed);
 
-    await supabase
-      .from('prescription_items')
-      .update({ qty_dispensed: newDispensed, status: itemStatus, medicine_id: medicineId })
-      .eq('id', item.id);
+    {
+      let { error: itemUpErr } = await supabase
+        .from('prescription_items')
+        .update({
+          qty_dispensed: newDispensed,
+          status: itemStatus,
+          medicine_id: medicineId,
+          owed_qty: owedQty,
+        })
+        .eq('id', item.id);
+      if (itemUpErr && /owed_qty|suggested_substitute|column .* does not exist/i.test(itemUpErr.message)) {
+        ({ error: itemUpErr } = await supabase
+          .from('prescription_items')
+          .update({
+            qty_dispensed: newDispensed,
+            status: itemStatus,
+            medicine_id: medicineId,
+          })
+          .eq('id', item.id));
+      }
+      if (itemUpErr) throw itemUpErr;
+    }
+
+    // REQ-69: controlled-drug register entry on dispense
+    const controlled = item.medicine?.is_controlled;
+    if (controlled) {
+      await addControlledEntry({
+        medicineId,
+        batchId: allocations?.[0]?.batch_id || null,
+        movementType: 'dispense',
+        quantity: -take,
+        patientId: rx.patient_id,
+        prescriptionId,
+        reason: 'Patient dispense',
+        actor,
+        req,
+      }).catch(() => null);
+    }
 
     const { data: med } = await supabase
       .from('medicines')

@@ -359,6 +359,32 @@ export async function fpMethods(req, res) {
   }
 }
 
+/** REQ-32: shared drug catalogue (same medicines table as Pharmacy). */
+export async function fpMedicines(req, res) {
+  try {
+    const { listStock } = await import('../services/stockService.js');
+    res.json(await listStock({ search: req.query.search || '' }));
+  } catch (err) {
+    handle(err, res);
+  }
+}
+
+/** REQ-10: DTG + iron counselling check for ANC. */
+export async function ancDtgIronCheck(req, res) {
+  try {
+    const { evaluateDtgIronFlag } = await import('../services/pharmacyRulesService.js');
+    res.json(
+      await evaluateDtgIronFlag({
+        patientId: req.query.patient_id || req.body?.patient_id,
+        ironGiven: req.query.iron_folate_given === '1' || req.body?.iron_folate_given,
+        regimenText: req.query.regimen || req.body?.regimen,
+      })
+    );
+  } catch (err) {
+    handle(err, res);
+  }
+}
+
 export async function fpClients(req, res) {
   try {
     res.json(await mch.listFpClients({ overdueOnly: req.query.overdue === '1' }));

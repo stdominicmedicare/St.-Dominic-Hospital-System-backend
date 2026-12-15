@@ -24,6 +24,11 @@ import {
   createPrescription,
   listToDispense,
   dispensePrescription,
+  reviewPrescription,
+  queryOrRejectPrescription,
+  listOwedItems,
+  bookPharmacyRefillPickup,
+  bookLabSampleAppointment,
 } from '../services/pharmacyDispenseService.js';
 import {
   receiveStock,
@@ -31,6 +36,18 @@ import {
   listStock,
   listExpiring,
 } from '../services/stockService.js';
+import {
+  listControlledRegister,
+  addControlledEntry,
+  listColdChainLogs,
+  addColdChainLog,
+  listDisposals,
+  recordDisposal,
+  listRequisitions,
+  createRequisition,
+  updateRequisition,
+} from '../services/pharmacyOpsService.js';
+import { evaluateDtgIronFlag, suggestSubstitutes } from '../services/pharmacyRulesService.js';
 import {
   getPendingCounts,
   listPriceList,
@@ -401,6 +418,232 @@ export async function pharmacyDispense(req, res) {
   } catch (err) {
     const status = err.code === 'PAYMENT_REQUIRED' ? 402 : 400;
     res.status(status).json({ error: err.message, code: err.code || undefined });
+  }
+}
+
+export async function pharmacyReview(req, res) {
+  try {
+    const result = await reviewPrescription({
+      prescriptionId: req.params.id,
+      notes: req.body?.notes || null,
+      acknowledgeInteractions: Boolean(req.body?.acknowledge_interactions ?? true),
+      dtgIronCounselled: Boolean(req.body?.dtg_iron_counselled),
+      dtgIronNotes: req.body?.dtg_iron_notes || null,
+      actor: actorFrom(req),
+      req,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message, code: err.code, warnings: err.warnings });
+  }
+}
+
+export async function pharmacyQueryReject(req, res) {
+  try {
+    const result = await queryOrRejectPrescription({
+      prescriptionId: req.params.id,
+      message: req.body?.message || req.body?.reason,
+      mode: req.body?.mode || 'query',
+      actor: actorFrom(req),
+      req,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+export async function pharmacyOwed(req, res) {
+  try {
+    res.json(await listOwedItems());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function pharmacySubstitutes(req, res) {
+  try {
+    res.json(
+      await suggestSubstitutes({
+        medicineId: req.query.medicine_id || req.body?.medicine_id || null,
+        medicationText: req.query.q || req.body?.medication_text || null,
+        limit: Number(req.query.limit) || 5,
+      })
+    );
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+export async function pharmacyDtgIronCheck(req, res) {
+  try {
+    res.json(
+      await evaluateDtgIronFlag({
+        patientId: req.query.patient_id || req.body?.patient_id,
+        ironGiven: req.body?.iron_folate_given,
+        regimenText: req.body?.regimen || req.query.regimen,
+      })
+    );
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+export async function pharmacyBookRefill(req, res) {
+  try {
+    const result = await bookPharmacyRefillPickup({
+      patientId: req.body.patient_id,
+      scheduledAt: req.body.scheduled_at || req.body.slot_start,
+      reason: req.body.reason || 'Pharmacy refill pick-up',
+      reminderPhone: req.body.reminder_phone || null,
+      reminderSms: req.body.reminder_sms !== false,
+      notes: req.body.notes || null,
+      prescriptionId: req.body.prescription_id || null,
+      actor: actorFrom(req),
+      req,
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message, code: err.code });
+  }
+}
+
+export async function pharmacyControlledList(req, res) {
+  try {
+    res.json(await listControlledRegister({ medicineId: req.query.medicine_id || null }));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function pharmacyControlledAdd(req, res) {
+  try {
+    const row = await addControlledEntry({
+      medicineId: req.body.medicine_id,
+      batchId: req.body.batch_id,
+      movementType: req.body.movement_type,
+      quantity: req.body.quantity,
+      balanceAfter: req.body.balance_after,
+      patientId: req.body.patient_id,
+      prescriptionId: req.body.prescription_id,
+      witnessName: req.body.witness_name,
+      reason: req.body.reason,
+      actor: actorFrom(req),
+      req,
+    });
+    res.status(201).json(row);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+export async function pharmacyColdChainList(req, res) {
+  try {
+    res.json(await listColdChainLogs());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function pharmacyColdChainAdd(req, res) {
+  try {
+    const row = await addColdChainLog({
+      location: req.body.location || 'pharmacy_fridge',
+      temperatureC: req.body.temperature_c,
+      notes: req.body.notes,
+      actor: actorFrom(req),
+      req,
+    });
+    res.status(201).json(row);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+export async function pharmacyDisposalList(req, res) {
+  try {
+    res.json(await listDisposals());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function pharmacyDisposalAdd(req, res) {
+  try {
+    const result = await recordDisposal({
+      medicineId: req.body.medicine_id,
+      batchId: req.body.batch_id,
+      quantity: req.body.quantity,
+      reason: req.body.reason,
+      method: req.body.method,
+      witnessedBy: req.body.witnessed_by,
+      actor: actorFrom(req),
+      req,
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+export async function pharmacyRequisitionsList(req, res) {
+  try {
+    res.json(await listRequisitions({ status: req.query.status || null }));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function pharmacyRequisitionCreate(req, res) {
+  try {
+    const row = await createRequisition({
+      fromUnit: req.body.from_unit,
+      toUnit: req.body.to_unit || 'pharmacy',
+      medicineId: req.body.medicine_id,
+      quantityRequested: req.body.quantity_requested,
+      notes: req.body.notes,
+      actor: actorFrom(req),
+      req,
+    });
+    res.status(201).json(row);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+export async function pharmacyRequisitionUpdate(req, res) {
+  try {
+    const row = await updateRequisition({
+      id: req.params.id,
+      status: req.body.status,
+      quantityIssued: req.body.quantity_issued,
+      notes: req.body.notes,
+      actor: actorFrom(req),
+      req,
+    });
+    res.json(row);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+export async function labBookSample(req, res) {
+  try {
+    const result = await bookLabSampleAppointment({
+      patientId: req.body.patient_id,
+      scheduledAt: req.body.scheduled_at || req.body.slot_start,
+      reason: req.body.reason || 'Lab sample',
+      preparationInstructions: req.body.preparation_instructions || req.body.prep_notes,
+      reminderPhone: req.body.reminder_phone || null,
+      reminderSms: req.body.reminder_sms !== false,
+      notes: req.body.notes || null,
+      labOrderId: req.body.lab_order_id || null,
+      actor: actorFrom(req),
+      req,
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message, code: err.code });
   }
 }
 

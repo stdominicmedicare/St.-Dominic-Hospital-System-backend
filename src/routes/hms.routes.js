@@ -323,6 +323,7 @@ router.get(
 router.get('/lab/worklist', requirePortal('lab'), p2.labWorklist);
 router.get('/lab/catalogue', requirePortal('lab'), p2.labCatalogue);
 router.post('/lab/catalogue', requirePortal('lab', { minLevel: 'edit' }), p2.labCatalogueUpsert);
+router.post('/lab/book-sample', requirePortal('lab', { minLevel: 'edit' }), p2.labBookSample);
 router.post('/lab/orders', requirePortal('lab', { minLevel: 'edit' }), p2.labCreateWalkIn);
 router.patch('/lab/orders/:id', requirePortal('lab', { minLevel: 'edit' }), p2.labAdvance);
 router.post('/lab/orders/:id/send', requirePortal('lab', { minLevel: 'edit' }), p2.labSend);
@@ -351,9 +352,24 @@ router.get('/lab/critical-comms', requirePortal('lab'), p2.labCriticalCommsList)
 router.get('/notifications', p2.myNotifications);
 router.post('/notifications/:id/read', p2.markMyNotificationRead);
 
-// --- Pharmacy (04) ---
+// --- Pharmacy (04) + Phase 6 Medium ---
 router.get('/pharmacy/to-dispense', requirePortal('pharmacy'), p2.pharmacyToDispense);
 router.post('/pharmacy/prescriptions/:id/dispense', requirePortal('pharmacy', { minLevel: 'edit' }), p2.pharmacyDispense);
+router.post('/pharmacy/prescriptions/:id/review', requirePortal('pharmacy', { minLevel: 'edit' }), p2.pharmacyReview);
+router.post('/pharmacy/prescriptions/:id/query', requirePortal('pharmacy', { minLevel: 'edit' }), p2.pharmacyQueryReject);
+router.get('/pharmacy/owed', requirePortal('pharmacy'), p2.pharmacyOwed);
+router.get('/pharmacy/substitutes', requirePortal('pharmacy'), p2.pharmacySubstitutes);
+router.get('/pharmacy/dtg-iron-check', requirePortal('pharmacy'), p2.pharmacyDtgIronCheck);
+router.post('/pharmacy/book-refill', requirePortal('pharmacy', { minLevel: 'edit' }), p2.pharmacyBookRefill);
+router.get('/pharmacy/controlled', requirePortal('pharmacy'), p2.pharmacyControlledList);
+router.post('/pharmacy/controlled', requirePortal('pharmacy', { minLevel: 'edit' }), p2.pharmacyControlledAdd);
+router.get('/pharmacy/cold-chain', requirePortal('pharmacy'), p2.pharmacyColdChainList);
+router.post('/pharmacy/cold-chain', requirePortal('pharmacy', { minLevel: 'edit' }), p2.pharmacyColdChainAdd);
+router.get('/pharmacy/disposals', requirePortal('pharmacy'), p2.pharmacyDisposalList);
+router.post('/pharmacy/disposals', requirePortal('pharmacy', { minLevel: 'edit' }), p2.pharmacyDisposalAdd);
+router.get('/pharmacy/requisitions', requirePortal('pharmacy'), p2.pharmacyRequisitionsList);
+router.post('/pharmacy/requisitions', requirePortal('pharmacy', { minLevel: 'edit' }), p2.pharmacyRequisitionCreate);
+router.patch('/pharmacy/requisitions/:id', requirePortal('pharmacy', { minLevel: 'edit' }), p2.pharmacyRequisitionUpdate);
 router.get('/pharmacy/stock', requirePortal('pharmacy'), p2.pharmacyStock);
 router.post('/pharmacy/receive', requirePortal('pharmacy', { minLevel: 'edit' }), p2.pharmacyReceive);
 router.post('/pharmacy/adjust', requirePortal('pharmacy', { minLevel: 'edit' }), p2.pharmacyAdjust);
@@ -389,6 +405,7 @@ router.get('/mch/home-counts', requirePortal('home'), p3.mchHomeCounts);
 router.get('/anc/kpis', requirePortal('anc'), p3.ancKpis);
 router.get('/anc/pregnancies', requirePortal('anc'), p3.ancList);
 router.get('/anc/defaulters', requirePortal('anc'), p3.ancDefaulters);
+router.get('/anc/dtg-iron-check', requirePortal('anc'), p3.ancDtgIronCheck);
 router.post('/anc/pregnancies', requirePortal('anc', { minLevel: 'edit' }), p3.ancRegister);
 router.get('/anc/pregnancies/:pregnancyId/visits', requirePortal('anc'), p3.ancVisits);
 router.post('/anc/visits', requirePortal('anc', { minLevel: 'edit' }), p3.ancSaveVisit);
@@ -437,6 +454,7 @@ router.post('/immunization/doses', requirePortal('immunization', { minLevel: 'ed
 // --- Family planning (09) ---
 router.get('/fp/kpis', requirePortal('fp'), p3.fpKpis);
 router.get('/fp/methods', requirePortal('fp'), p3.fpMethods);
+router.get('/fp/medicines', requirePortal('fp'), p3.fpMedicines);
 router.get('/fp/clients', requirePortal('fp'), p3.fpClients);
 router.post('/fp/encounters', requirePortal('fp', { minLevel: 'edit' }), p3.fpSave);
 

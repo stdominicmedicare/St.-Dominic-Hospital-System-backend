@@ -8,7 +8,7 @@ import { writeAuditLog } from './auditService.js';
 import { appointmentReminderBody, sendSms, smsConfig } from './smsService.js';
 import { normalizeCallOutcome } from './defaulterRules.js';
 
-export const CLINICS = ['opd', 'anc', 'pnc', 'immunization', 'fp', 'hiv'];
+export const CLINICS = ['opd', 'anc', 'pnc', 'immunization', 'fp', 'hiv', 'pharmacy', 'lab'];
 export const HMS_STATUSES = ['booked', 'reminded', 'arrived', 'seen', 'missed'];
 
 const LEGACY_STATUS = {
