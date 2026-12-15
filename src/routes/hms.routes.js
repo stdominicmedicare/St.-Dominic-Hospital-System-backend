@@ -407,6 +407,7 @@ router.get('/anc/pregnancies', requirePortal('anc'), p3.ancList);
 router.get('/anc/defaulters', requirePortal('anc'), p3.ancDefaulters);
 router.get('/anc/dtg-iron-check', requirePortal('anc'), p3.ancDtgIronCheck);
 router.post('/anc/pregnancies', requirePortal('anc', { minLevel: 'edit' }), p3.ancRegister);
+router.patch('/anc/pregnancies/:pregnancyId', requirePortal('anc', { minLevel: 'edit' }), p3.ancUpdatePregnancy);
 router.get('/anc/pregnancies/:pregnancyId/visits', requirePortal('anc'), p3.ancVisits);
 router.post('/anc/visits', requirePortal('anc', { minLevel: 'edit' }), p3.ancSaveVisit);
 router.post('/anc/pregnancies/:pregnancyId/refer-maternity', requirePortal('anc', { minLevel: 'edit' }), p3.ancReferMaternity);

@@ -5,6 +5,16 @@
 import { supabase } from '../config/supabase.js';
 import { writeAuditLog } from './auditService.js';
 import { validatePassword } from '../utils/passwordPolicy.js';
+import { canSeePortal, normalizeFlags } from '../permissions/hmsRoles.js';
+
+/** REQ-12 — verified / sent / completed (mirrors labService.isLabResultFinal). */
+function isVerifiedLabStatus(status) {
+  const st = String(status || '').toLowerCase();
+  const mapped = { ordered: 'requested', collected: 'sample_collected', completed: 'verified', resulted: 'result_entered' }[
+    st
+  ] || st;
+  return ['verified', 'sent', 'completed'].includes(mapped);
+}
 
 export const PATIENT_SELECT = [
   'id',
@@ -119,7 +129,20 @@ export async function registerHmsPatient(body = {}, actor = {}, req = null) {
   const full_name = buildFullName(body);
   if (!full_name) throw new Error('first_name/last_name or full_name is required');
   if (!body.sex) throw new Error('sex is required');
-  if (!body.date_of_birth) throw new Error('date_of_birth is required');
+
+  // REQ-75: estimated age when DOB unknown — derive approx DOB (Jan 1 of birth year)
+  let dateOfBirth = body.date_of_birth || null;
+  let dobEstimated = Boolean(body.dob_estimated);
+  let estimatedAgeYears =
+    body.estimated_age_years != null && body.estimated_age_years !== ''
+      ? parseInt(body.estimated_age_years, 10)
+      : null;
+  if (!dateOfBirth && estimatedAgeYears != null && !Number.isNaN(estimatedAgeYears) && estimatedAgeYears >= 0) {
+    const year = new Date().getUTCFullYear() - estimatedAgeYears;
+    dateOfBirth = `${year}-01-01`;
+    dobEstimated = true;
+  }
+  if (!dateOfBirth) throw new Error('date_of_birth or estimated_age_years is required');
   if (!body.data_consent) {
     throw new Error('Patient data-storage consent is required before registration');
   }
@@ -135,7 +158,7 @@ export async function registerHmsPatient(body = {}, actor = {}, req = null) {
     const duplicates = await findDuplicatePatients({
       full_name,
       phone: body.phone,
-      date_of_birth: body.date_of_birth,
+      date_of_birth: dateOfBirth,
       email: body.email || null,
     });
     if (duplicates.length) {
@@ -156,7 +179,7 @@ export async function registerHmsPatient(body = {}, actor = {}, req = null) {
       full_name,
       role: 'Patient',
       phone: body.phone || null,
-      date_of_birth: body.date_of_birth || null,
+      date_of_birth: dateOfBirth || null,
       data_consent: true,
       data_consent_method: 'staff_registration',
     },
@@ -170,7 +193,9 @@ export async function registerHmsPatient(body = {}, actor = {}, req = null) {
     last_name: body.last_name || null,
     sex: body.sex,
     phone: body.phone || null,
-    date_of_birth: body.date_of_birth,
+    date_of_birth: dateOfBirth,
+    dob_estimated: dobEstimated,
+    estimated_age_years: dobEstimated ? estimatedAgeYears : null,
     national_id: body.national_id || null,
     insurance_scheme: body.insurance_scheme || 'none',
     insurance_member_no: body.insurance_member_no || null,
@@ -190,13 +215,27 @@ export async function registerHmsPatient(body = {}, actor = {}, req = null) {
     updated_at: now,
   };
 
-  await supabase.from('profiles').update(demo).eq('id', authData.user.id);
+  let { error: updErr } = await supabase.from('profiles').update(demo).eq('id', authData.user.id);
+  if (updErr && /dob_estimated|estimated_age_years|column .* does not exist/i.test(updErr.message || '')) {
+    const { dob_estimated: _de, estimated_age_years: _ea, ...withoutEst } = demo;
+    ({ error: updErr } = await supabase.from('profiles').update(withoutEst).eq('id', authData.user.id));
+  }
+  if (updErr) throw updErr;
 
-  const { data: finalProfile, error } = await supabase
+  let { data: finalProfile, error } = await supabase
     .from('profiles')
     .select(PATIENT_SELECT)
     .eq('id', authData.user.id)
     .single();
+  if (error && /dob_estimated|estimated_age_years|column .* does not exist/i.test(error.message || '')) {
+    ({ data: finalProfile, error } = await supabase
+      .from('profiles')
+      .select(
+        'id, email, full_name, phone, mrn, date_of_birth, role, is_active, merged_into_id, data_consent, data_consent_at, data_consent_method, created_at, updated_at'
+      )
+      .eq('id', authData.user.id)
+      .single());
+  }
   if (error) throw error;
 
   await writeAuditLog({
@@ -382,6 +421,10 @@ export async function getHmsTimeline(patientId, { canAccessHiv = false, actor = 
 
   for (const e of encounters.data || []) {
     if (e.module === 'hiv' && !canAccessHiv) continue;
+    // REQ-12: lab encounters mirror order workflow (often in_progress / result_entered).
+    // Verified lab results are emitted from lab_orders below — do not list unverified
+    // lab encounters as timeline "results".
+    if (String(e.module || '').toLowerCase() === 'lab') continue;
     events.push({
       type: 'encounter',
       module: e.module,
@@ -417,15 +460,19 @@ export async function getHmsTimeline(patientId, { canAccessHiv = false, actor = 
       data: a,
     });
   }
+  // REQ-12: timeline lists lab results only when verified (or equivalent final state).
+  // In-progress / result_entered / cancelled orders are omitted so unverified values
+  // are never presented as clinical results.
   for (const l of labOrders.data || []) {
+    if (!isVerifiedLabStatus(l.status)) continue;
     events.push({
       type: 'lab',
       module: 'lab',
       occurred_at: l.created_at,
       status: l.status,
-      summary: `Lab ${l.request_no || ''} · ${l.status}`.trim(),
+      summary: `Lab ${l.request_no || ''} · verified`.trim(),
       source_id: l.id,
-      data: l,
+      data: { ...l, verified_only: true },
     });
   }
   for (const p of prescriptions.data || []) {
@@ -470,9 +517,15 @@ export async function getHmsTimeline(patientId, { canAccessHiv = false, actor = 
 }
 
 const PATIENT_SELECT_LEGACY =
-  'id, email, full_name, phone, mrn, date_of_birth, role, is_active, merged_into_id, data_consent, data_consent_at, data_consent_method, created_at, updated_at';
+  'id, email, full_name, phone, mrn, date_of_birth, dob_estimated, estimated_age_years, role, is_active, merged_into_id, data_consent, data_consent_at, data_consent_method, created_at, updated_at';
 
-export async function listPatientsForHms({ q = '', limit = 50, includeInactive = false } = {}) {
+export async function listPatientsForHms({
+  q = '',
+  limit = 50,
+  includeInactive = false,
+  actorRole = null,
+  actorFlags = {},
+} = {}) {
   const trimmed = String(q || '').trim();
   const looksLikeId =
     trimmed &&
@@ -481,6 +534,11 @@ export async function listPatientsForHms({ q = '', limit = 50, includeInactive =
       /^[\d+\-\s()]{7,}$/.test(trimmed) ||
       /^NHIS/i.test(trimmed) ||
       /^[A-Z0-9]{6,}$/i.test(trimmed));
+
+  const flags = normalizeFlags(actorFlags || {});
+  const canHiv = canSeePortal(actorRole, 'hiv', flags);
+  const canAnc = canSeePortal(actorRole, 'anc', flags);
+  const canFp = canSeePortal(actorRole, 'fp', flags);
 
   const run = async (selectCols, { prioritizeIdentifiers = false } = {}) => {
     let query = supabase
@@ -549,11 +607,36 @@ export async function listPatientsForHms({ q = '', limit = 50, includeInactive =
     }
   }
 
-  return rows.map((r) => ({
-    ...r,
-    mother: motherByChild[r.id] || null,
-    mother_name: motherByChild[r.id]?.full_name || null,
-  }));
+  // REQ-39: load program membership server-side; only expose portals the actor may see.
+  const [hivEnr, ancPreg, fpEnc] = await Promise.all([
+    canHiv
+      ? supabase.from('hiv_enrollments').select('patient_id').in('patient_id', ids).limit(500)
+      : Promise.resolve({ data: [] }),
+    canAnc
+      ? supabase.from('anc_pregnancies').select('patient_id').in('patient_id', ids).limit(500)
+      : Promise.resolve({ data: [] }),
+    canFp
+      ? supabase.from('fp_encounters').select('patient_id').in('patient_id', ids).limit(500)
+      : Promise.resolve({ data: [] }),
+  ]);
+
+  const hivSet = new Set((hivEnr.data || []).map((r) => r.patient_id));
+  const ancSet = new Set((ancPreg.data || []).map((r) => r.patient_id));
+  const fpSet = new Set((fpEnc.data || []).map((r) => r.patient_id));
+
+  return rows.map((r) => {
+    const programs = {};
+    if (canHiv && hivSet.has(r.id)) programs.hiv = true;
+    if (canAnc && ancSet.has(r.id)) programs.anc = true;
+    if (canFp && fpSet.has(r.id)) programs.fp = true;
+    // Unauthorized roles never receive program keys — prevents search-snippet leaks.
+    return {
+      ...r,
+      mother: motherByChild[r.id] || null,
+      mother_name: motherByChild[r.id]?.full_name || null,
+      programs: Object.keys(programs).length ? programs : undefined,
+    };
+  });
 }
 
 /** REQ-104: clinical mother–baby links queryable from patient record. */

@@ -267,8 +267,13 @@ export async function createStaffUser(payload, actor, req) {
   }
 
   const forceChange = payload.require_password_change !== false;
+  const hivFromTitle = Boolean(titleOpt?.flags?.can_access_hiv);
+  const hivAccess = Boolean(payload.can_access_hiv) || hivFromTitle;
+  // REQ-43: Admin and HIV-flagged staff always require MFA.
   const mfaRequired =
-    appRole === 'Admin' ? true : Boolean(payload.mfa_required ?? payload.require_2fa);
+    appRole === 'Admin' || hivAccess
+      ? true
+      : Boolean(payload.mfa_required ?? payload.require_2fa);
 
   const { data: authData, error: authError } = await supabase.auth.admin.createUser({
     email,
@@ -283,12 +288,11 @@ export async function createStaffUser(payload, actor, req) {
   if (authError) throw Object.assign(new Error(authError.message), { status: 400 });
 
   const now = new Date().toISOString();
-  const hivFromTitle = Boolean(titleOpt?.flags?.can_access_hiv);
   const jobTitle =
     (titleOpt && titleOpt.title) ||
     payload.job_title ||
     defaultJobTitleForRole(toHmsRole(appRole) || appRole, {
-      can_access_hiv: Boolean(payload.can_access_hiv) || hivFromTitle,
+      can_access_hiv: hivAccess,
     });
   const profileUpdate = {
     role: appRole,
@@ -296,7 +300,7 @@ export async function createStaffUser(payload, actor, req) {
     phone,
     department,
     job_title: jobTitle,
-    can_access_hiv: Boolean(payload.can_access_hiv) || hivFromTitle,
+    can_access_hiv: hivAccess,
     can_verify_lab: Boolean(payload.can_verify_lab),
     can_give_discounts: Boolean(payload.can_give_discounts),
     can_export_reports:
@@ -401,6 +405,7 @@ export async function updateStaffUser(userId, payload, actor, req) {
       }
       if (titleOpt.flags?.can_access_hiv) {
         updates.can_access_hiv = true;
+        updates.mfa_required = true; // REQ-43
       }
     } else {
       updates.job_title = null;
@@ -439,15 +444,37 @@ export async function updateStaffUser(userId, payload, actor, req) {
     const val = payload[key] !== undefined ? payload[key] : alt;
     if (val !== undefined) {
       const next = Boolean(val);
-      // Admin always requires MFA
-      const effective =
-        key === 'mfa_required' && (updates.role || before.role) === 'Admin' ? true : next;
+      const roleNow = updates.role || before.role;
+      const hivNow =
+        updates.can_access_hiv !== undefined
+          ? Boolean(updates.can_access_hiv)
+          : Boolean(before.can_access_hiv);
+      // Admin + HIV-flagged always require MFA (REQ-43)
+      let effective = next;
+      if (key === 'mfa_required' && (roleNow === 'Admin' || hivNow)) effective = true;
+      if (key === 'can_access_hiv' && next) {
+        updates.mfa_required = true;
+        if (!Boolean(before.mfa_required)) {
+          permissionBefore.mfa_required = false;
+          permissionAfter.mfa_required = true;
+        }
+      }
       if (Boolean(before[key]) !== effective) {
         permissionBefore[key] = Boolean(before[key]);
         permissionAfter[key] = effective;
       }
       updates[key] = effective;
     }
+  }
+
+  // Final harden: if HIV access ends up on, MFA stays on.
+  const hivFinal =
+    updates.can_access_hiv !== undefined
+      ? Boolean(updates.can_access_hiv)
+      : Boolean(before.can_access_hiv);
+  const roleFinal = updates.role || before.role;
+  if (roleFinal === 'Admin' || hivFinal) {
+    updates.mfa_required = true;
   }
 
   if (typeof payload.is_active === 'boolean') {

@@ -244,6 +244,98 @@ export async function registerPregnancy(body = {}, actor = {}, req = null) {
   return { ...data, encounter_id: encounter.id, patient };
 }
 
+/** REQ-53: update EDD from dating scan (or manual override). REQ-54: birth plan / Td history. */
+export async function updatePregnancy(pregnancyId, body = {}, actor = {}, req = null) {
+  if (!pregnancyId) throw new Error('pregnancy_id is required');
+  const { data: before, error: bErr } = await supabase
+    .from('anc_pregnancies')
+    .select('*')
+    .eq('id', pregnancyId)
+    .single();
+  if (bErr || !before) throw new Error('Pregnancy not found');
+
+  const updates = { updated_at: new Date().toISOString() };
+
+  if (body.edd != null && String(body.edd).trim()) {
+    updates.edd = String(body.edd).slice(0, 10);
+    updates.edd_source = body.edd_source || (body.dating_scan_date ? 'dating_scan' : 'manual');
+  }
+  if (body.dating_scan_date != null) {
+    updates.dating_scan_date = body.dating_scan_date ? String(body.dating_scan_date).slice(0, 10) : null;
+  }
+  if (body.dating_scan_ga_weeks != null && body.dating_scan_ga_weeks !== '') {
+    updates.dating_scan_ga_weeks = Number(body.dating_scan_ga_weeks);
+  }
+  if (body.edd_source) updates.edd_source = String(body.edd_source);
+
+  // Birth plan (REQ-54)
+  for (const k of [
+    'birth_plan_facility',
+    'birth_plan_transport',
+    'birth_plan_companion',
+    'birth_plan_emergency_funds',
+  ]) {
+    if (body[k] !== undefined) updates[k] = body[k] || null;
+  }
+
+  // Td history (REQ-54) — replace array when provided
+  if (Array.isArray(body.td_history)) {
+    updates.td_history = body.td_history.map((d, i) => ({
+      dose_no: d.dose_no != null ? parseInt(d.dose_no, 10) : i + 1,
+      given_date: d.given_date ? String(d.given_date).slice(0, 10) : null,
+      notes: d.notes || null,
+    }));
+  } else if (body.td_dose_no != null && body.td_given_date) {
+    const existing = Array.isArray(before.td_history) ? [...before.td_history] : [];
+    const doseNo = parseInt(body.td_dose_no, 10);
+    const idx = existing.findIndex((d) => Number(d.dose_no) === doseNo);
+    const entry = {
+      dose_no: doseNo,
+      given_date: String(body.td_given_date).slice(0, 10),
+      notes: body.td_notes || null,
+    };
+    if (idx >= 0) existing[idx] = entry;
+    else existing.push(entry);
+    updates.td_history = existing.sort((a, b) => Number(a.dose_no) - Number(b.dose_no));
+  }
+
+  let { data, error } = await supabase
+    .from('anc_pregnancies')
+    .update(updates)
+    .eq('id', pregnancyId)
+    .select('*')
+    .single();
+  if (error && /column .* does not exist/i.test(error.message || '')) {
+    // Fallback if migration not applied yet — still allow EDD-only update
+    const minimal = { edd: updates.edd, updated_at: updates.updated_at };
+    if (!minimal.edd) throw error;
+    ({ data, error } = await supabase
+      .from('anc_pregnancies')
+      .update(minimal)
+      .eq('id', pregnancyId)
+      .select('*')
+      .single());
+  }
+  if (error) throw error;
+
+  await writeAuditLog({
+    actorId: actor.id,
+    actorEmail: actor.email,
+    actorRole: actor.role,
+    action: 'update',
+    resourceType: 'anc_pregnancy',
+    resourceId: pregnancyId,
+    patientId: before.patient_id,
+    module: 'anc',
+    before,
+    after: data,
+    req,
+  });
+
+  const patient = await patientBrief(before.patient_id);
+  return { ...data, patient };
+}
+
 export async function listAncVisits(pregnancyId) {
   const { data, error } = await supabase
     .from('anc_visits')
@@ -335,16 +427,37 @@ export async function saveAncVisit(body = {}, actor = {}, req = null) {
   }
   if (error) throw error;
 
-  await supabase
-    .from('anc_pregnancies')
-    .update({
-      high_risk: risk.high_risk,
-      high_risk_reasons: risk.reasons,
-      risk_notes: risk.reasons.join('; ') || preg.risk_notes,
-      hb_g_dl: body.hb_g_dl != null ? Number(body.hb_g_dl) : preg.hb_g_dl,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', preg.id);
+  const pregUpdates = {
+    high_risk: risk.high_risk,
+    high_risk_reasons: risk.reasons,
+    risk_notes: risk.reasons.join('; ') || preg.risk_notes,
+    hb_g_dl: body.hb_g_dl != null ? Number(body.hb_g_dl) : preg.hb_g_dl,
+    updated_at: new Date().toISOString(),
+  };
+  // REQ-54: persist birth plan on visit save when provided
+  for (const k of [
+    'birth_plan_facility',
+    'birth_plan_transport',
+    'birth_plan_companion',
+    'birth_plan_emergency_funds',
+  ]) {
+    if (body[k] !== undefined) pregUpdates[k] = body[k] || null;
+  }
+  // Append today's Td dose to pregnancy history when marked given
+  if (body.td_given) {
+    const existing = Array.isArray(preg.td_history) ? [...preg.td_history] : [];
+    const doseNo =
+      body.td_dose_no != null
+        ? parseInt(body.td_dose_no, 10)
+        : existing.length
+          ? Math.max(...existing.map((d) => Number(d.dose_no) || 0)) + 1
+          : 1;
+    if (!existing.some((d) => Number(d.dose_no) === doseNo && d.given_date === visitDate)) {
+      existing.push({ dose_no: doseNo, given_date: visitDate, notes: body.td_notes || 'Given at ANC visit' });
+      pregUpdates.td_history = existing.sort((a, b) => Number(a.dose_no) - Number(b.dose_no));
+    }
+  }
+  await supabase.from('anc_pregnancies').update(pregUpdates).eq('id', preg.id);
 
   let appointment = null;
   if (nextVisit) {
@@ -1015,36 +1128,62 @@ export async function getPncKpis() {
 
 export async function listPncDue({ includeMissed = true } = {}) {
   const today = todayStr();
+  // Prefer upcoming / recent window so the portal loads quickly (avoid N+1 over all history)
+  const windowStart = addDays(today, -14);
   let q = supabase
     .from('pnc_schedules')
     .select('*')
     .in('status', includeMissed ? ['booked', 'arrived', 'missed'] : ['booked', 'arrived'])
+    .gte('due_date', windowStart)
     .order('due_date', { ascending: true })
-    .limit(100);
+    .limit(80);
   const { data, error } = await q;
   if (error) throw error;
-  const rows = data || [];
-  const enriched = [];
-  for (const row of rows) {
-    const mother = await patientBrief(row.mother_id);
-    const baby = row.baby_patient_id ? await patientBrief(row.baby_patient_id) : null;
-    let delivery = null;
-    if (row.delivery_id) {
-      const { data: d } = await supabase.from('deliveries').select('*').eq('id', row.delivery_id).maybeSingle();
-      delivery = d;
-    }
+  let rows = data || [];
+
+  // Batch-load mothers, babies, deliveries
+  const motherIds = [...new Set(rows.map((r) => r.mother_id).filter(Boolean))];
+  const babyIds = [...new Set(rows.map((r) => r.baby_patient_id).filter(Boolean))];
+  const deliveryIds = [...new Set(rows.map((r) => r.delivery_id).filter(Boolean))];
+  const profileIds = [...new Set([...motherIds, ...babyIds])];
+  const { data: profiles } = profileIds.length
+    ? await supabase
+        .from('profiles')
+        .select('id, full_name, mrn, date_of_birth, phone, sex')
+        .in('id', profileIds)
+    : { data: [] };
+  const byProfile = Object.fromEntries((profiles || []).map((p) => [p.id, p]));
+  const { data: deliveries } = deliveryIds.length
+    ? await supabase.from('deliveries').select('*').in('id', deliveryIds)
+    : { data: [] };
+  const byDelivery = Object.fromEntries((deliveries || []).map((d) => [d.id, d]));
+
+  const enriched = rows.map((row) => {
     let status = row.status;
     if (row.status === 'booked' && row.due_date < today) status = 'missed';
     else if (row.status === 'booked' && row.due_date === today) status = 'booked';
-    enriched.push({
+    return {
       ...row,
       status,
       days_late: daysLate(row.due_date, today),
-      mother,
-      baby,
-      delivery,
-    });
-  }
+      mother: byProfile[row.mother_id] || null,
+      baby: row.baby_patient_id ? byProfile[row.baby_patient_id] || null : null,
+      delivery: row.delivery_id ? byDelivery[row.delivery_id] || null : null,
+    };
+  });
+
+  // Surface today's / week-6 visits first
+  enriched.sort((a, b) => {
+    const score = (r) => {
+      let s = 0;
+      if (r.due_date === today) s += 100;
+      if (r.visit_code === 'pnc4_week6') s += 40;
+      if (r.status === 'booked' || r.status === 'arrived') s += 20;
+      if (r.status === 'missed') s -= 10;
+      return s;
+    };
+    return score(b) - score(a) || String(a.due_date || '').localeCompare(String(b.due_date || ''));
+  });
   return enriched;
 }
 
@@ -1069,6 +1208,7 @@ export async function savePncVisit(body = {}, actor = {}, req = null) {
     breastfeeding: body.breastfeeding || null,
     mood_screen: Boolean(body.mood_screen),
     fp_counselled: Boolean(body.fp_counselled),
+    wound_check: body.wound_check || null,
     baby_weight_kg: body.baby_weight_kg != null ? Number(body.baby_weight_kg) : null,
     baby_temp_c: body.baby_temp_c != null ? Number(body.baby_temp_c) : null,
     cord_status: body.cord_status || null,
@@ -1082,7 +1222,11 @@ export async function savePncVisit(body = {}, actor = {}, req = null) {
     created_by: actor.id || null,
   };
 
-  const { data: visit, error } = await supabase.from('pnc_visits').insert(payload).select('*').single();
+  let { data: visit, error } = await supabase.from('pnc_visits').insert(payload).select('*').single();
+  if (error && /wound_check|column .* does not exist/i.test(error.message || '')) {
+    const { wound_check: _w, ...withoutWound } = payload;
+    ({ data: visit, error } = await supabase.from('pnc_visits').insert(withoutWound).select('*').single());
+  }
   if (error) throw error;
 
   if (body.schedule_id) {
@@ -1111,15 +1255,98 @@ export async function savePncVisit(body = {}, actor = {}, req = null) {
     await supabase.from('pnc_visits').update({ appointment_id: appointment.id }).eq('id', visit.id);
   }
 
+  // REQ-144 / REQ-20: create real FP follow-up when counselled or week-6
   let fpLink = null;
-  let immLink = null;
-  if (body.visit_code === 'pnc4_week6' || body.link_fp || body.link_immunization) {
-    if (body.link_fp !== false) {
+  let fpEncounter = null;
+  const wantFp =
+    Boolean(body.fp_counselled) ||
+    body.visit_code === 'pnc4_week6' ||
+    body.link_fp === true;
+  if (wantFp && body.link_fp !== false) {
+    try {
+      const today = visitDate;
+      const { data: existingFp } = await supabase
+        .from('fp_encounters')
+        .select('id, fp_no, status')
+        .eq('patient_id', body.mother_id)
+        .eq('provided_at', today)
+        .eq('status', 'counselled')
+        .limit(1)
+        .maybeSingle();
+      if (existingFp) {
+        fpEncounter = existingFp;
+      } else {
+        const fpNo = await nextDocumentNo('fp');
+        const fpPayload = {
+          patient_id: body.mother_id,
+          fp_no: fpNo,
+          client_type: 'new',
+          provided_at: today,
+          counseling_notes: `From PNC${body.visit_code ? ` (${body.visit_code})` : ''} visit ${visit.id}`,
+          status: 'counselled',
+          provided_by: actor.id || null,
+          next_visit: null,
+        };
+        const { data: createdFp, error: fpErr } = await supabase
+          .from('fp_encounters')
+          .insert(fpPayload)
+          .select('*')
+          .single();
+        if (!fpErr) fpEncounter = createdFp;
+      }
+      fpLink = {
+        portal: 'fp',
+        mother_id: body.mother_id,
+        counselled: true,
+        encounter_id: fpEncounter?.id || null,
+        path: `/hms/fp?patient_id=${encodeURIComponent(body.mother_id)}`,
+      };
+    } catch {
       fpLink = { portal: 'fp', mother_id: body.mother_id, counselled: true };
     }
-    if (body.baby_patient_id || body.link_immunization) {
-      immLink = { portal: 'immunization', patient_id: body.baby_patient_id || null };
+  }
+
+  // REQ-20: week-6 / link_immunization → ensure baby vaccine card + book 6-week imm visit
+  let immLink = null;
+  let immAppointment = null;
+  const babyId = body.baby_patient_id || body.newborn_patient_id || null;
+  const wantImm =
+    body.visit_code === 'pnc4_week6' || body.link_immunization === true || Boolean(babyId && body.link_immunization);
+  if (wantImm && babyId) {
+    try {
+      const baby = await patientBrief(babyId);
+      const dob = baby?.date_of_birth;
+      if (dob) {
+        const { data: existingDoses } = await supabase
+          .from('immunization_card_doses')
+          .select('id')
+          .eq('patient_id', babyId)
+          .limit(1);
+        if (!existingDoses?.length) {
+          await createImmunizationCardForChild(babyId, dob, actor, req);
+        }
+        // Book immunization appointment for doses due around week 6 (age_days ~42)
+        immAppointment = await bookAppointment({
+          patientId: babyId,
+          clinic: 'immunization',
+          scheduledAt: `${visitDate}T10:00:00.000Z`,
+          reason: 'PNC week-6 vaccines (Penta1/OPV1/etc.)',
+          sourceModule: 'pnc',
+          actor,
+          req,
+        });
+      }
+      immLink = {
+        portal: 'immunization',
+        patient_id: babyId,
+        appointment_id: immAppointment?.id || null,
+        path: `/hms/immunization?patient_id=${encodeURIComponent(babyId)}`,
+      };
+    } catch {
+      immLink = { portal: 'immunization', patient_id: babyId };
     }
+  } else if (body.visit_code === 'pnc4_week6' || body.link_immunization) {
+    immLink = { portal: 'immunization', patient_id: babyId };
   }
 
   const encounter = await createEncounter({
@@ -1149,6 +1376,8 @@ export async function savePncVisit(body = {}, actor = {}, req = null) {
   return {
     visit: { ...visit, encounter_id: encounter.id, is_urgent: urgent },
     appointment,
+    fp_encounter: fpEncounter,
+    immunization_appointment: immAppointment,
     links: { fp: fpLink, immunization: immLink },
   };
 }
@@ -1614,9 +1843,22 @@ export async function saveFpEncounter(body = {}, actor = {}, req = null) {
     stock_movement_id: stock?.movements?.[0]?.id || null,
     status: body.status || 'method_given',
     provided_by: actor.id || null,
+    pregnancy_check: body.pregnancy_check || null,
   };
 
-  const { data: enc, error } = await supabase.from('fp_encounters').insert(payload).select('*').single();
+  // REQ-73: late return must record pregnancy check when days overdue
+  if (body.require_pregnancy_check && !body.pregnancy_check) {
+    const err = new Error('Pregnancy check required for late re-supply return');
+    err.code = 'PREGNANCY_CHECK_REQUIRED';
+    err.status = 400;
+    throw err;
+  }
+
+  let { data: enc, error } = await supabase.from('fp_encounters').insert(payload).select('*').single();
+  if (error && /pregnancy_check|column .* does not exist/i.test(error.message || '')) {
+    const { pregnancy_check: _pc, ...withoutPc } = payload;
+    ({ data: enc, error } = await supabase.from('fp_encounters').insert(withoutPc).select('*').single());
+  }
   if (error) throw error;
 
   // Patch stock reference id

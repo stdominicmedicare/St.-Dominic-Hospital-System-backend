@@ -138,6 +138,8 @@ export async function patientsList(req, res) {
       q: req.query.q || '',
       limit: Number(req.query.limit) || 50,
       includeInactive: req.query.inactive === '1',
+      actorRole: req.role,
+      actorFlags: normalizeFlags(req.profile || req.flags || {}),
     });
     const enriched = rows.map((p) => ({
       ...p,
@@ -301,7 +303,12 @@ export async function icuBedSummary(req, res) {
 
 export async function patientsExportXlsx(req, res) {
   try {
-    const rows = await listPatientsForHms({ q: req.query.q || '', limit: 500 });
+    const rows = await listPatientsForHms({
+      q: req.query.q || '',
+      limit: 500,
+      actorRole: req.role,
+      actorFlags: normalizeFlags(req.profile || req.flags || {}),
+    });
     const buffer = await buildExcelBuffer(
       'Patients',
       ['Patient ID', 'Name', 'Sex', 'DOB', 'Phone', 'Insurance', 'Active'],
@@ -336,7 +343,12 @@ export async function patientsExportXlsx(req, res) {
 
 export async function patientsExportPdf(req, res) {
   try {
-    const rows = await listPatientsForHms({ q: req.query.q || '', limit: 200 });
+    const rows = await listPatientsForHms({
+      q: req.query.q || '',
+      limit: 200,
+      actorRole: req.role,
+      actorFlags: normalizeFlags(req.profile || req.flags || {}),
+    });
     const buffer = await buildPdfBuffer('Patient register', [
       {
         heading: 'Patients',

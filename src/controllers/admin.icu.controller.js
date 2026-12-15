@@ -7,7 +7,7 @@ export async function getIcuBeds(req, res) {
   try {
     const { data, error } = await supabase
       .from('icu_beds')
-      .select('id, bed_number, bed_type, ward, floor, equipment_list, status, current_patient_id, created_at')
+      .select('id, bed_number, bed_type, ward, floor, equipment_list, equipment_status, status, current_patient_id, created_at')
       .order('bed_number');
     if (error) return res.status(500).json({ error: error.message });
     res.json(data || []);
@@ -50,7 +50,7 @@ export async function createIcuBed(req, res) {
 export async function updateIcuBed(req, res) {
   try {
     const { id } = req.params;
-    const { bed_type, ward, floor, equipment_list, status } = req.body;
+    const { bed_type, ward, floor, equipment_list, equipment_status, status } = req.body;
     const updates = { updated_at: new Date().toISOString() };
     if (bed_type !== undefined) updates.bed_type = String(bed_type).trim();
     if (ward !== undefined) updates.ward = String(ward).trim() || null;
@@ -61,6 +61,13 @@ export async function updateIcuBed(req, res) {
         : (typeof equipment_list === 'string'
             ? equipment_list.split(',').map((s) => s.trim()).filter(Boolean)
             : []);
+    }
+    // REQ-138: map of equipment name → in_use | free | faulty
+    if (equipment_status !== undefined) {
+      updates.equipment_status =
+        equipment_status && typeof equipment_status === 'object' && !Array.isArray(equipment_status)
+          ? equipment_status
+          : {};
     }
     if (['available', 'occupied', 'reserved', 'maintenance'].includes(status)) updates.status = status;
     const { data, error } = await supabase.from('icu_beds').update(updates).eq('id', id).select().single();

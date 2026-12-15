@@ -7,6 +7,7 @@ import { createEncounter, updateEncounterStatus } from './encounterService.js';
 import { writeAuditLog } from './auditService.js';
 import { appointmentReminderBody, sendSms, smsConfig } from './smsService.js';
 import { normalizeCallOutcome } from './defaulterRules.js';
+import { gaWeeksFromLmp } from './mchRules.js';
 
 export const CLINICS = ['opd', 'anc', 'pnc', 'immunization', 'fp', 'hiv', 'pharmacy', 'lab'];
 export const HMS_STATUSES = ['booked', 'reminded', 'arrived', 'seen', 'missed'];
@@ -374,6 +375,7 @@ export async function listAppointments({
   }
 
   const { data, error } = await q;
+  let rows;
   if (error) {
     // Fallback without joins if FK names differ
     let q2 = supabase.from('appointments').select('*').order('scheduled_at', { ascending: true }).limit(limit);
@@ -386,17 +388,55 @@ export async function listAppointments({
     }
     const fallback = await q2;
     if (fallback.error) throw fallback.error;
-    return (fallback.data || []).map((r) =>
-      defaulters || r.hms_status === 'missed'
-        ? { ...r, list_label: 'Missed / defaulters', defaulter_kind: 'appointment_missed' }
-        : r
-    );
+    rows = fallback.data || [];
+  } else {
+    rows = data || [];
   }
-  return (data || []).map((r) =>
-    defaulters || r.hms_status === 'missed'
-      ? { ...r, list_label: 'Missed / defaulters', defaulter_kind: 'appointment_missed' }
-      : r
-  );
+
+  // REQ-24: enrich ANC appointments with live GA from pregnancy LMP (prefer active)
+  const ancPatientIds = [
+    ...new Set(rows.filter((r) => r.clinic === 'anc' && r.patient_id).map((r) => r.patient_id)),
+  ];
+  let pregByPatient = {};
+  if (ancPatientIds.length) {
+    const { data: pregs } = await supabase
+      .from('anc_pregnancies')
+      .select('id, patient_id, lmp, edd, status, created_at')
+      .in('patient_id', ancPatientIds)
+      .not('lmp', 'is', null)
+      .order('created_at', { ascending: false });
+    for (const p of pregs || []) {
+      const cur = pregByPatient[p.patient_id];
+      if (!cur) {
+        pregByPatient[p.patient_id] = p;
+        continue;
+      }
+      // Prefer active over delivered/closed
+      if (cur.status !== 'active' && p.status === 'active') pregByPatient[p.patient_id] = p;
+    }
+  }
+
+  return rows.map((r) => {
+    let enriched = r;
+    if (r.clinic === 'anc' && pregByPatient[r.patient_id]) {
+      const preg = pregByPatient[r.patient_id];
+      const onDate = r.scheduled_at || r.slot_start || new Date();
+      const ga = gaWeeksFromLmp(preg.lmp, onDate);
+      // Only show live GA when clinically plausible (0–42 weeks)
+      const showGa = ga != null && ga >= 0 && ga <= 42;
+      enriched = {
+        ...r,
+        ga_weeks: showGa ? ga : null,
+        edd: showGa ? preg.edd || null : preg.edd || null,
+        pregnancy_id: preg.id,
+        ga_label: showGa ? `${ga} weeks GA (live)` : null,
+      };
+    }
+    if (defaulters || r.hms_status === 'missed') {
+      return { ...enriched, list_label: 'Missed / defaulters', defaulter_kind: 'appointment_missed' };
+    }
+    return enriched;
+  });
 }
 
 /** REQ-21: record tracing call outcome on a missed appointment. */

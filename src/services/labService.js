@@ -423,6 +423,16 @@ export async function verifyResult({ itemId, actor = {}, req = null }) {
   if (!resultRow) throw new Error('Enter result before verify');
   if (resultRow.locked) throw new Error('Already verified');
 
+  // REQ-42: block self-verification — enterer cannot verify even with can_verify_lab.
+  if (resultRow.entered_by && actor.id && resultRow.entered_by === actor.id) {
+    throw Object.assign(
+      new Error(
+        'You cannot verify a result you entered. Ask another authorized user to verify.'
+      ),
+      { status: 403, code: 'SELF_VERIFY_FORBIDDEN' }
+    );
+  }
+
   const { data: result, error } = await supabase
     .from('lab_results')
     .update({

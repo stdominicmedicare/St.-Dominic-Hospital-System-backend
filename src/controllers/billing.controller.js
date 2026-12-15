@@ -4,6 +4,7 @@
 import { supabase } from '../config/supabase.js';
 import { writeAuditLog } from '../services/auditService.js';
 import { buildPdfBuffer, sendBinary } from '../services/exportService.js';
+import { canAccessHiv, maskChargeRow } from '../utils/hivPrivacy.js';
 
 async function nextInvoiceNo() {
   const year = new Date().getUTCFullYear();
@@ -64,7 +65,8 @@ export async function listChargeItems(req, res) {
       .eq('is_active', true)
       .order('name');
     if (error) return res.status(500).json({ error: error.message });
-    res.json(data || []);
+    const allowed = canAccessHiv(req);
+    res.json((data || []).map((r) => maskChargeRow(r, allowed)));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -122,7 +124,12 @@ export async function getInvoice(req, res) {
       patientId: inv.patient_id,
       req,
     });
-    res.json({ ...inv, lines: lines || [], payments: payments || [] });
+    const allowed = canAccessHiv(req);
+    res.json({
+      ...inv,
+      lines: (lines || []).map((l) => maskChargeRow(l, allowed)),
+      payments: payments || [],
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

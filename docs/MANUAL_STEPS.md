@@ -32,6 +32,10 @@ Code for these features is in the repo. Complete the host/Supabase/MessageBird s
 | Security portal | Shows Supabase TOTP label (not “provider TODO”) |
 | Admin without TOTP while enforcement on | Blocked from `/hms/*` APIs |
 
+### A.1 HIV-flagged staff MFA (REQ-43)
+
+Same TOTP flow as Admin. Profiles with `can_access_hiv` get `mfa_required` on create/update; auth middleware also treats the HIV flag as MFA-required. Apply `20261216_easy_ni_batch1.sql` to backfill existing HIV users, then enroll via `/mfa` before turning on `ENABLE_MFA_ENFORCEMENT`.
+
 ---
 
 ## B. Appointment SMS — Brevo

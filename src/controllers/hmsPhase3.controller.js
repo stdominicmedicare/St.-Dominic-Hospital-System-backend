@@ -70,6 +70,16 @@ export async function ancRegister(req, res) {
   }
 }
 
+/** REQ-53/54: dating-scan EDD, birth plan, Td history */
+export async function ancUpdatePregnancy(req, res) {
+  try {
+    const row = await mch.updatePregnancy(req.params.pregnancyId, req.body || {}, actorFrom(req), req);
+    res.json(row);
+  } catch (err) {
+    handle(err, res);
+  }
+}
+
 export async function ancVisits(req, res) {
   try {
     res.json(await mch.listAncVisits(req.params.pregnancyId));
@@ -398,6 +408,9 @@ export async function fpSave(req, res) {
     const row = await mch.saveFpEncounter(req.body || {}, actorFrom(req), req);
     res.status(201).json(row);
   } catch (err) {
+    if (err.code === 'PREGNANCY_CHECK_REQUIRED') {
+      return res.status(err.status || 400).json({ error: err.message, code: err.code });
+    }
     handle(err, res);
   }
 }

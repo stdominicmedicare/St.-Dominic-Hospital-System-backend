@@ -3,7 +3,8 @@
  * Attaches req.user (id, email), req.role and req.profile from profiles table.
  * Rejects deactivated / locked accounts.
  * Hard-blocks expired passwords / force-change except /auth/me and /auth/change-password.
- * MFA: Administrators always have mfa_required; soft/hard gate via ENABLE_MFA_ENFORCEMENT.
+ * MFA: Administrators and can_access_hiv users always have mfa_required;
+ * soft/hard gate via ENABLE_MFA_ENFORCEMENT (REQ-43).
  */
 import { createClient } from '@supabase/supabase-js';
 import { supabase as supabaseAdmin } from '../config/supabase.js';
@@ -134,7 +135,9 @@ export async function authMiddleware(req, res, next) {
 
   const aal = getAalFromToken(token);
   const isAdmin = profile?.role === 'Admin';
-  const mfaRequired = isAdmin || Boolean(profile?.mfa_required);
+  // REQ-43: HIV-flagged users require MFA the same way as Admin (column + flag harden).
+  const mfaRequired =
+    isAdmin || Boolean(profile?.mfa_required) || Boolean(profile?.can_access_hiv);
   const enforceMfa = process.env.ENABLE_MFA_ENFORCEMENT === 'true';
   const supabaseMfaOn = process.env.ENABLE_SUPABASE_MFA === 'true';
   // Soft prompt when TOTP is enabled; hard block only when enforcement is on.

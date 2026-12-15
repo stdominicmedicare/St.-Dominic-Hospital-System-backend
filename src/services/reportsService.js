@@ -245,6 +245,9 @@ export async function getDashboardAlignedCounts(filters = {}) {
     fp_clients_today: fpToday.count || 0,
     patients_registered_today: patientsToday.count || 0,
     total_patients: patientsTotal.count || 0,
+    // REQ-34: clarify MPI vs program activity counts for dashboard reconcile
+    mpi_note:
+      'total_patients = master patient index (all Patient profiles, not merged). Program tiles (ANC/PNC/imm/FP) are activity counts for the selected day/range — they are not subsets of MPI and will not sum to total_patients.',
     encounters_by_module: byModule,
   };
 }
@@ -639,11 +642,13 @@ async function runPharmacy(filters) {
 
 async function runRevenue(filters) {
   const f = parseFilters(filters);
+  const fromTs = `${f.from}T00:00:00.000Z`;
+  const toTs = `${f.to}T23:59:59.999Z`;
   const { data: payments } = await supabase
     .from('payments')
     .select('id, amount, method, payment_method, created_at, invoice_id')
-    .gte('created_at', `${f.from}T00:00:00.000Z`)
-    .lte('created_at', `${f.to}T23:59:59.999Z`)
+    .gte('created_at', fromTs)
+    .lte('created_at', toTs)
     .limit(2000);
   const rows = payments || [];
   const byMethod = {};
@@ -657,17 +662,75 @@ async function runRevenue(filters) {
   const { data: lines } = await supabase
     .from('invoice_lines')
     .select('id, description, line_total, source_module, created_at')
-    .gte('created_at', `${f.from}T00:00:00.000Z`)
-    .lte('created_at', `${f.to}T23:59:59.999Z`)
+    .gte('created_at', fromTs)
+    .lte('created_at', toTs)
     .limit(2000);
   const byService = {};
   for (const l of lines || []) {
     const k = l.source_module || l.description || 'Other';
     byService[k] = (byService[k] || 0) + (Number(l.line_total) || 0);
   }
+
+  // REQ-166: prepaid booking, no-show, refund sections
+  const { data: bookedAppts } = await supabase
+    .from('appointments')
+    .select('id, payment_status, hms_status, scheduled_at')
+    .gte('scheduled_at', fromTs)
+    .lte('scheduled_at', toTs)
+    .limit(3000);
+  const appts = bookedAppts || [];
+  const prepaid = appts.filter((a) => a.payment_status === 'paid');
+  const prepaidNoShow = prepaid.filter((a) => a.hms_status === 'missed');
+  const refundedBookings = appts.filter((a) => a.payment_status === 'refunded');
+
+  let creditNotesTotal = 0;
+  let creditNotesCount = 0;
+  const { data: creditNotes, error: cnErr } = await supabase
+    .from('credit_notes')
+    .select('id, amount, total, created_at')
+    .gte('created_at', fromTs)
+    .lte('created_at', toTs)
+    .limit(2000);
+  if (!cnErr) {
+    for (const cn of creditNotes || []) {
+      creditNotesCount += 1;
+      creditNotesTotal += Number(cn.amount ?? cn.total) || 0;
+    }
+  }
+
   return {
     title: 'Revenue by service & payment',
-    summary: { total_collected: total, payments: rows.length, by_method: byMethod, by_service: byService },
+    summary: {
+      total_collected: total,
+      payments: rows.length,
+      by_method: byMethod,
+      by_service: byService,
+      prepaid_bookings: prepaid.length,
+      prepaid_no_shows: prepaidNoShow.length,
+      refunded_bookings: refundedBookings.length,
+      credit_notes_count: creditNotesCount,
+      credit_notes_total: creditNotesTotal,
+    },
+    sections: [
+      {
+        title: 'Prepaid bookings',
+        note: 'Appointments with payment_status=paid in range',
+        count: prepaid.length,
+        no_show_among_prepaid: prepaidNoShow.length,
+      },
+      {
+        title: 'No-shows (prepaid)',
+        note: 'Paid bookings marked missed',
+        count: prepaidNoShow.length,
+      },
+      {
+        title: 'Refunds',
+        note: 'Refunded bookings + credit notes',
+        refunded_bookings: refundedBookings.length,
+        credit_notes_count: creditNotesCount,
+        credit_notes_total: creditNotesTotal,
+      },
+    ],
     columns: ['When', 'Method', 'Amount'],
     rows: rows.slice(0, 500).map((p) => [
       String(p.created_at || '').slice(0, 16),

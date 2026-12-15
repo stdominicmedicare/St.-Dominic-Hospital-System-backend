@@ -62,12 +62,29 @@ import {
   getOrCreateOpenInvoice,
 } from '../services/billingService.js';
 import { buildPdfBuffer, sendBinary } from '../services/exportService.js';
+import {
+  canAccessHiv,
+  maskLabTestRow,
+  maskChargeRow,
+} from '../utils/hivPrivacy.js';
 
 function actorFrom(req) {
   return {
     id: req.user?.id,
     email: req.user?.email || req.profile?.email,
     role: req.role,
+  };
+}
+
+/** REQ-37 — strip HIV-coded labels for non-flagged / non-Admin viewers. */
+function maskLabOrderForViewer(order, allowed) {
+  if (!order || allowed) return order;
+  return {
+    ...order,
+    items: (order.items || []).map((it) => ({
+      ...it,
+      test: maskLabTestRow(it.test, allowed),
+    })),
   };
 }
 
@@ -224,7 +241,8 @@ export async function labWorklist(req, res) {
       status: req.query.status || null,
       pendingOnly: req.query.all !== '1',
     });
-    res.json(data);
+    const allowed = canAccessHiv(req);
+    res.json((data || []).map((o) => maskLabOrderForViewer(o, allowed)));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -232,7 +250,9 @@ export async function labWorklist(req, res) {
 
 export async function labCatalogue(req, res) {
   try {
-    res.json(await listCatalogue());
+    const rows = await listCatalogue();
+    const allowed = canAccessHiv(req);
+    res.json((rows || []).map((t) => maskLabTestRow(t, allowed)));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -309,7 +329,9 @@ export async function labVerify(req, res) {
     });
     res.json(result);
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    const status =
+      err.status || (err.code === 'SELF_VERIFY_FORBIDDEN' ? 403 : 400);
+    res.status(status).json({ error: err.message, code: err.code || undefined });
   }
 }
 
@@ -753,7 +775,14 @@ export async function billingInvoiceDetail(req, res) {
       module: 'billing',
       req,
     });
-    res.json({ ...inv, lines: lines || [], payments: payments || [], credit_notes: credits || [] });
+    const allowed = canAccessHiv(req);
+    const maskedLines = (lines || []).map((l) => maskChargeRow(l, allowed));
+    res.json({
+      ...inv,
+      lines: maskedLines,
+      payments: payments || [],
+      credit_notes: credits || [],
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -821,7 +850,9 @@ export async function billingCreditNote(req, res) {
 
 export async function billingPriceList(req, res) {
   try {
-    res.json(await listPriceList({ activeOnly: req.query.all !== '1' }));
+    const rows = await listPriceList({ activeOnly: req.query.all !== '1' });
+    const allowed = canAccessHiv(req);
+    res.json((rows || []).map((r) => maskChargeRow(r, allowed)));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

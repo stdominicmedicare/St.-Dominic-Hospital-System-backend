@@ -10,10 +10,16 @@ import { PATIENT_MIN_FIELDS, safeCreateEncounter } from '../services/patientProf
 /** Get ICU dashboard: beds, stats, pending admission requests, critical alerts. */
 export async function getDashboard(req, res) {
   try {
-    const { data: beds, error: bedsError } = await supabase
+    let { data: beds, error: bedsError } = await supabase
       .from('icu_beds')
-      .select('id, bed_number, bed_type, ward, floor, equipment_list, status, current_patient_id, admission_id')
+      .select('id, bed_number, bed_type, ward, floor, equipment_list, equipment_status, status, current_patient_id, admission_id')
       .order('bed_number');
+    if (bedsError && /equipment_status|column .* does not exist/i.test(bedsError.message || '')) {
+      ({ data: beds, error: bedsError } = await supabase
+        .from('icu_beds')
+        .select('id, bed_number, bed_type, ward, floor, equipment_list, status, current_patient_id, admission_id')
+        .order('bed_number'));
+    }
 
     if (bedsError) return res.status(500).json({ error: bedsError.message });
 
